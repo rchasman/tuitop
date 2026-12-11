@@ -3,6 +3,7 @@ import { PALETTES } from "./themes.ts"
 import type {
   ActiveModal,
   AppState,
+  ChartMode,
   HistoryBuffers,
   ProcessInfo,
   SignalChoice,
@@ -25,6 +26,17 @@ function pushRing(list: readonly number[], value: number): readonly number[] {
   return next
 }
 
+function memRatios(snapshot: SystemSnapshot): { readonly used: number; readonly app: number } {
+  const total = snapshot.memory.totalBytes
+  if (total <= 0) {
+    return { used: 0, app: 0 }
+  }
+  return {
+    used: clamp(snapshot.memory.usedBytes / total, 0, 1),
+    app: clamp(snapshot.memory.appBytes / total, 0, 1),
+  }
+}
+
 export function createInitialState(
   snapshot: SystemSnapshot,
   options: {
@@ -33,16 +45,17 @@ export function createInitialState(
     readonly demoMode: boolean
   },
 ): AppState {
-  const memRatio =
-    snapshot.memory.totalBytes > 0
-      ? clamp(snapshot.memory.usedBytes / snapshot.memory.totalBytes, 0, 1)
-      : 0
+  const mem = memRatios(snapshot)
 
   const history: HistoryBuffers = {
     cpu: [snapshot.cpu.total],
-    mem: [memRatio],
+    cpuUser: [snapshot.cpu.user],
+    cpuSys: [snapshot.cpu.sys],
+    mem: [mem.used],
+    memApp: [mem.app],
     netRx: [snapshot.network.rxBytesPerSec],
     netTx: [snapshot.network.txBytesPerSec],
+    timestamps: [snapshot.timestamp],
   }
 
   const initial: AppState = {
@@ -50,6 +63,8 @@ export function createInitialState(
     history,
     sortKey: "cpu",
     sortDir: "desc",
+    chartMode: "cpu",
+    wallMode: false,
     filter: "",
     filterActive: false,
     groupByApp: false,
@@ -191,19 +206,20 @@ export function applySnapshot(state: AppState, snapshot: SystemSnapshot): AppSta
   if (state.paused) {
     return state
   }
-  const memRatio =
-    snapshot.memory.totalBytes > 0
-      ? clamp(snapshot.memory.usedBytes / snapshot.memory.totalBytes, 0, 1)
-      : 0
+  const mem = memRatios(snapshot)
 
   const next: AppState = {
     ...state,
     snapshot,
     history: {
       cpu: pushRing(state.history.cpu, snapshot.cpu.total),
-      mem: pushRing(state.history.mem, memRatio),
+      cpuUser: pushRing(state.history.cpuUser, snapshot.cpu.user),
+      cpuSys: pushRing(state.history.cpuSys, snapshot.cpu.sys),
+      mem: pushRing(state.history.mem, mem.used),
+      memApp: pushRing(state.history.memApp, mem.app),
       netRx: pushRing(state.history.netRx, snapshot.network.rxBytesPerSec),
       netTx: pushRing(state.history.netTx, snapshot.network.txBytesPerSec),
+      timestamps: pushRing(state.history.timestamps, snapshot.timestamp),
     },
     sampleCount: state.sampleCount + 1,
   }
@@ -245,6 +261,34 @@ export function toggleSortDir(state: AppState): AppState {
   return {
     ...state,
     sortDir: state.sortDir === "desc" ? "asc" : "desc",
+  }
+}
+
+function chartModeTitle(mode: ChartMode): string {
+  if (mode === "net") {
+    return "Network I/O"
+  }
+  if (mode === "mem") {
+    return "Memory Pressure"
+  }
+  return "CPU Telemetry"
+}
+
+export function setChartMode(state: AppState, mode: ChartMode): AppState {
+  return {
+    ...state,
+    chartMode: mode,
+    statusMessage: `Chart: ${chartModeTitle(mode)}`,
+    statusKind: "info",
+  }
+}
+
+export function toggleWallMode(state: AppState): AppState {
+  return {
+    ...state,
+    wallMode: !state.wallMode,
+    modal: "none",
+    filterActive: false,
   }
 }
 

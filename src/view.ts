@@ -1,10 +1,9 @@
 import {
   center,
   type Color,
+  createTransition,
   Dialog,
   drawBox,
-  drawMeter,
-  drawSparkline,
   type Frame,
   Input,
   inset,
@@ -12,17 +11,18 @@ import {
   mergeStyles,
   paint,
   type Rect,
+  setCell,
   split,
   type StyleInput,
   Table,
   type TableColumn,
   type TableRow,
   text,
+  type Transition,
   truncate,
   widthOf,
   wrap,
 } from "tui"
-import { drawBrailleAreaGraph, drawDualNetGraph, drawSegmentedBar } from "./charts.ts"
 import {
   clamp,
   formatBytes,
@@ -33,9 +33,10 @@ import {
   formatUptime,
   padLeft,
 } from "./format.ts"
+import { createPixelSurface, type PixelClip, type PixelSurface } from "./pixel.ts"
 import { findSelectedProcess, processRowId, selectVisibleProcesses } from "./state.ts"
-import { getPalette, loadColor, type Palette } from "./themes.ts"
-import type { AppState, ProcessInfo, SignalChoice, SortKey } from "./types.ts"
+import { getPalette, loadColor, loadHex, type Palette, thermalCoreHex } from "./themes.ts"
+import type { AppState, ChartMode, ProcessInfo, SignalChoice, SortKey } from "./types.ts"
 
 export interface ViewCallbacks {
   readonly onHighlightProcess: (rowId: string) => void
@@ -73,37 +74,39 @@ function split3(
   return [parts[0] ?? EMPTY_RECT, parts[1] ?? EMPTY_RECT, parts[2] ?? EMPTY_RECT]
 }
 
+function split4(
+  rect: Rect,
+  direction: "rows" | "columns",
+  s0: number,
+  s1: number,
+  s2: number,
+  s3: number,
+  gap = 0,
+): readonly [Rect, Rect, Rect, Rect] {
+  const sizes: number[] = [s0, s1, s2, s3]
+  const parts = split(rect, direction, sizes, gap)
+  return [
+    parts[0] ?? EMPTY_RECT,
+    parts[1] ?? EMPTY_RECT,
+    parts[2] ?? EMPTY_RECT,
+    parts[3] ?? EMPTY_RECT,
+  ]
+}
+
+function bgStyle(palette: Palette, style: StyleInput): StyleInput {
+  return mergeStyles(palette.surfaceBg, style)
+}
+
 function panelStyle(palette: Palette, style: StyleInput): StyleInput {
   return mergeStyles(palette.surfacePanel, style)
 }
 
-function overlayStyle(palette: Palette, style: StyleInput): StyleInput {
-  return mergeStyles(palette.surfaceOverlay, style)
+function raisedStyle(palette: Palette, style: StyleInput): StyleInput {
+  return mergeStyles(palette.surfaceRaised, style)
 }
 
-function drawPanel(
-  frame: Frame,
-  rect: Rect,
-  title: string,
-  palette: Palette,
-  focused = false,
-): Rect {
-  paint(frame, rect, palette.surfacePanel)
-  const borderColor = focused ? palette.focusBorder : palette.border
-  const inner = drawBox(frame.cells, rect, {
-    border: "rounded",
-    style: frame.styles.style({ fg: borderColor, bg: palette.surfacePanel.bg }),
-    title,
-    titleStyle: frame.styles.style({
-      fg: focused ? palette.accent : palette.fg,
-      bg: palette.surfacePanel.bg,
-      bold: true,
-    }),
-  })
-  if (inner.columns <= 2 || inner.rows <= 0) {
-    return inner
-  }
-  return inset(inner, [0, 1])
+function overlayStyle(palette: Palette, style: StyleInput): StyleInput {
+  return mergeStyles(palette.surfaceOverlay, style)
 }
 
 function drawRightText(
@@ -118,56 +121,57 @@ function drawRightText(
   text(frame, x, y, truncate(value, rect.columns), style)
 }
 
-function headerStatusBadge(state: AppState, palette: Palette): { readonly label: string; readonly bg: Color } {
-  if (state.paused) {
-    return { label: " PAUSED ", bg: palette.mid }
+/** Linearly samples a history series `back` steps from its newest value. */
+function sampleHistory(values: readonly number[], back: number): number {
+  const len = values.length
+  if (len === 0) {
+    return 0
   }
-  if (state.demoMode) {
-    return { label: ` DEMO ${formatInterval(state.intervalMs)} `, bg: palette.accent }
-  }
-  return { label: ` LIVE ${formatInterval(state.intervalMs)} `, bg: palette.low }
+  const pos = clamp(len - 1 - back, 0, len - 1)
+  const idx = Math.floor(pos)
+  const from = values[idx] ?? 0
+  const to = values[Math.min(len - 1, idx + 1)] ?? from
+  return from + (to - from) * (pos - idx)
 }
 
-function drawHeader(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
-  paint(frame, rect, palette.surfacePanel)
-  const snap = state.snapshot
-  const badgeStyle: StyleInput = { bg: palette.accentBg, fg: palette.accentFg, bold: true }
-  const hostStyle = panelStyle(palette, { fg: palette.fg, bold: true })
-  const mutedStyle = panelStyle(palette, { fg: palette.muted })
-
-  let x = rect.x + 1
-  x = text(frame, x, rect.y, " tuitop ", badgeStyle) + 1
-  x = text(frame, x, rect.y, snap.hostname, hostStyle) + 1
-
-  const meta = `${snap.platform}/${snap.arch} · ${snap.cpu.model} (${snap.cpu.coreCount}c)`
-  const statusBadge = headerStatusBadge(state, palette)
-  const statusLabel = statusBadge.label
-  const statusStyle: StyleInput = { bg: statusBadge.bg, fg: palette.surfaceBg.bg, bold: true }
-  const rightMeta = `up ${formatUptime(snap.uptimeSeconds)}  load ${snap.cpu.load1.toFixed(2)} ${snap.cpu.load5.toFixed(2)} ${snap.cpu.load15.toFixed(2)}  `
-  const themeTag = ` [${palette.name}] `
-
-  const rightWidth = widthOf(rightMeta) + widthOf(statusLabel) + widthOf(themeTag) + 1
-  const availForMeta = rect.x + rect.columns - x - rightWidth - 1
-  if (availForMeta > 10) {
-    text(frame, x, rect.y, truncate(meta, availForMeta), mutedStyle)
+/** Builds a compact 5-cell visual heat bar for inline process CPU load. */
+function cpuHeatBar(cpuPct: number): string {
+  const blocks = [" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉", "█"]
+  const norm = clamp(cpuPct / 100, 0, 1)
+  const eighths = Math.round(norm * 5 * 8)
+  let out = ""
+  for (let i = 0; i < 5; i++) {
+    const rem = clamp(eighths - i * 8, 0, 8)
+    out += blocks[rem] ?? " "
   }
+  return out
+}
 
-  let rx = rect.x + rect.columns - 1
-  const themeW = widthOf(themeTag)
-  if (rx - themeW > x) {
-    rx -= themeW
-    text(frame, rx, rect.y, themeTag, mutedStyle)
+function formatCompactKpiRate(bytesPerSec: number): { readonly num: string; readonly unit: string } {
+  const safe = Math.max(0, Number.isFinite(bytesPerSec) ? bytesPerSec : 0)
+  if (safe >= 1024 * 1024 * 1024) {
+    return { num: `${(safe / (1024 * 1024 * 1024)).toFixed(1)}G`, unit: "GB/s" }
   }
-  const statusW = widthOf(statusLabel)
-  if (rx - statusW > x) {
-    rx -= statusW
-    text(frame, rx, rect.y, statusLabel, statusStyle)
+  if (safe >= 1024 * 1024) {
+    return { num: `${(safe / (1024 * 1024)).toFixed(1)}M`, unit: "MB/s" }
   }
-  const rightMetaW = widthOf(rightMeta)
-  if (rx - rightMetaW > x) {
-    rx -= rightMetaW
-    text(frame, rx, rect.y, rightMeta, mutedStyle)
+  if (safe >= 1024) {
+    return { num: `${(safe / 1024).toFixed(0)}K`, unit: "KB/s" }
   }
+  return { num: `${Math.round(safe)}B`, unit: "B/s" }
+}
+
+function headerStatusBadge(
+  state: AppState,
+  palette: Palette,
+): { readonly label: string; readonly bg: Color; readonly fg: Color } {
+  if (state.paused) {
+    return { label: " PAUSED ", bg: palette.mid, fg: palette.bg }
+  }
+  if (state.demoMode) {
+    return { label: ` DEMO ${formatInterval(state.intervalMs)} `, bg: palette.accent, fg: palette.bg }
+  }
+  return { label: ` LIVE ${formatInterval(state.intervalMs)} `, bg: palette.low, fg: palette.bg }
 }
 
 function statusColor(kind: AppState["statusKind"], palette: Palette): Color {
@@ -180,14 +184,65 @@ function statusColor(kind: AppState["statusKind"], palette: Palette): Color {
   return palette.accent
 }
 
-function chooseCoreGridColumns(coreCount: number, rows: number, columns: number): number {
-  if (coreCount > rows * 2 && columns >= 45) {
-    return 3
+function chartModeLabel(mode: ChartMode): string {
+  if (mode === "net") {
+    return "Network I/O"
   }
-  if (coreCount > rows && columns >= 28) {
-    return 2
+  if (mode === "mem") {
+    return "Memory Pressure"
   }
-  return 1
+  return "CPU Telemetry"
+}
+
+function footerHints(state: AppState): readonly (readonly [string, string])[] {
+  if (state.wallMode) {
+    return [
+      ["w / Esc", "exit shader wall"],
+      ["t", "theme"],
+      ["spc", "pause"],
+      ["q", "quit"],
+    ]
+  }
+  if (state.filterActive) {
+    return [
+      ["Enter", "apply filter"],
+      ["Esc", "clear/exit"],
+    ]
+  }
+  return [
+    ["1/2/3", "chart"],
+    ["w", "wall"],
+    ["/", "filter"],
+    ["s", "sort"],
+    ["g", "group"],
+    ["↵", "info"],
+    ["k", "signal"],
+    ["spc", "pause"],
+    ["t", "theme"],
+    ["?", "help"],
+    ["q", "quit"],
+  ]
+}
+
+function chartAccentHex(mode: ChartMode, palette: Palette): number {
+  if (mode === "net") {
+    return palette.netRxHex
+  }
+  if (mode === "mem") {
+    return palette.memAppHex
+  }
+  return palette.accentHex
+}
+
+function sortBadge(key: SortKey, dir: "asc" | "desc"): string {
+  return `${key.toUpperCase()} ${dir === "desc" ? "▼" : "▲"}`
+}
+
+function headerLabel(label: string, key: SortKey, activeKey: SortKey, dir: "asc" | "desc"): string {
+  if (key !== activeKey) {
+    return label
+  }
+  return `${label}${dir === "desc" ? "▼" : "▲"}`
 }
 
 function processCountLabel(state: AppState, visibleCount: number): string {
@@ -200,14 +255,25 @@ function processCountLabel(state: AppState, visibleCount: number): string {
   return `${state.snapshot.totalProcessCount}`
 }
 
+function trailingProcessWidth(groupByApp: boolean, wide: boolean, gap: number): number {
+  if (groupByApp) {
+    return 6 + gap + 6 + gap + 6
+  }
+  if (wide) {
+    return 6 + gap + 6 + gap + 6 + gap + 10
+  }
+  return 6 + gap + 6
+}
+
 function buildProcessColumns(state: AppState, wide: boolean): readonly TableColumn[] {
   if (state.groupByApp) {
     return [
       { label: "CNT", width: 4, align: "right" },
       { label: headerLabel("APPLICATION", "name", state.sortKey, state.sortDir) },
-      { label: headerLabel("CPU%", "cpu", state.sortKey, state.sortDir), width: 7, align: "right" },
+      { label: "HEAT", width: 5 },
+      { label: headerLabel("CPU%", "cpu", state.sortKey, state.sortDir), width: 6, align: "right" },
       { label: headerLabel("MEM%", "mem", state.sortKey, state.sortDir), width: 6, align: "right" },
-      { label: "RSS", width: 7, align: "right" },
+      { label: "RSS", width: 6, align: "right" },
     ]
   }
   if (wide) {
@@ -215,6 +281,7 @@ function buildProcessColumns(state: AppState, wide: boolean): readonly TableColu
       { label: headerLabel("PID", "pid", state.sortKey, state.sortDir), width: 6, align: "right" },
       { label: headerLabel("NAME", "name", state.sortKey, state.sortDir) },
       { label: "USER", width: 9 },
+      { label: "HEAT", width: 5 },
       { label: headerLabel("CPU%", "cpu", state.sortKey, state.sortDir), width: 6, align: "right" },
       { label: headerLabel("MEM%", "mem", state.sortKey, state.sortDir), width: 6, align: "right" },
       { label: "RSS", width: 6, align: "right" },
@@ -224,828 +291,1340 @@ function buildProcessColumns(state: AppState, wide: boolean): readonly TableColu
   return [
     { label: headerLabel("PID", "pid", state.sortKey, state.sortDir), width: 6, align: "right" },
     { label: headerLabel("NAME", "name", state.sortKey, state.sortDir) },
+    { label: "HEAT", width: 5 },
     { label: headerLabel("CPU%", "cpu", state.sortKey, state.sortDir), width: 6, align: "right" },
     { label: "RSS", width: 6, align: "right" },
   ]
 }
 
-function drawFooter(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
-  paint(frame, rect, palette.surfacePanel)
-  const keyStyle = panelStyle(palette, { fg: palette.accent, bold: true })
-  const labelStyle = panelStyle(palette, { fg: palette.muted })
-
-  const hints: readonly (readonly [string, string])[] = state.filterActive
-    ? [
-        ["Enter", "apply"],
-        ["Esc", "clear/exit"],
-      ]
-    : [
-        ["/", "filter"],
-        ["s", "sort"],
-        ["r", "rev"],
-        ["g", "group"],
-        ["↵", "inspect"],
-        ["k", "signal"],
-        ["spc", "pause"],
-        ["+/-", "rate"],
-        ["t", "theme"],
-        ["?", "help"],
-        ["q", "quit"],
-      ]
-
-  const statusText = state.statusMessage
-  const statusWidth = statusText.length > 0 ? widthOf(statusText) + 2 : 0
-  const maxHintX = rect.x + rect.columns - statusWidth - 1
-
-  let x = rect.x + 1
-  for (let i = 0; i < hints.length; i++) {
-    const pair = hints[i]
-    if (!pair) {
-      continue
-    }
-    const pieceWidth = widthOf(pair[0]) + 1 + widthOf(pair[1]) + 2
-    if (x + pieceWidth > maxHintX) {
-      break
-    }
-    x = text(frame, x, rect.y, pair[0], keyStyle)
-    x = text(frame, x, rect.y, ` ${pair[1]}  `, labelStyle)
-  }
-
-  if (statusText.length > 0) {
-    const statusFg = statusColor(state.statusKind, palette)
-    drawRightText(
-      frame,
-      { x: rect.x, y: rect.y, columns: rect.columns - 1, rows: 1 },
-      rect.y,
-      statusText,
-      panelStyle(palette, { fg: statusFg }),
-    )
-  }
+interface PlotMeta {
+  left: number
+  top: number
+  width: number
+  height: number
+  peak: number
+  hoverAt: number
+  edgeY: number
+  hoverPrimaryY: number
+  hoverSecondaryY: number
+  tipX: number
+  tipY: number
+  primaryValues: readonly number[]
+  secondaryValues: readonly number[]
+  primaryLabel: string
+  secondaryLabel: string
+  primaryColor: Color
+  secondaryColor: Color
+  primaryHex: number
+  secondaryHex: number
+  formatVal: (v: number) => string
 }
 
-function drawCpuPanel(
-  frame: Frame,
-  rect: Rect,
-  state: AppState,
-  palette: Palette,
-  showCores: boolean,
-): void {
-  const cpu = state.snapshot.cpu
-  const inner = drawPanel(frame, rect, `CPU · ${formatPercent(cpu.total)}`, palette)
-  if (inner.columns < 12 || inner.rows < 2) {
-    return
+export interface ViewRenderer {
+  readonly render: (frame: Frame, state: AppState, callbacks: ViewCallbacks) => void
+}
+
+export function createViewRenderer(): ViewRenderer {
+  const surface: PixelSurface = createPixelSurface()
+  const curveHeights = new Float32Array(1024)
+
+  // Smooth spring/easing transitions for hero KPIs and per-core thermal tiles.
+  const cpuShown = createTransition(0, { duration: 420 })
+  const memShown = createTransition(0, { duration: 420 })
+  const rxShown = createTransition(0, { duration: 420 })
+  const loadShown = createTransition(0, { duration: 420 })
+  const netPeakScale = createTransition(64 * 1024, { duration: 550 })
+  let coreTransitions: Transition[] = []
+
+  const plot: PlotMeta = {
+    left: 0,
+    top: 0,
+    width: 0,
+    height: 0,
+    peak: 1,
+    hoverAt: -1,
+    edgeY: 0,
+    hoverPrimaryY: 0,
+    hoverSecondaryY: 0,
+    tipX: 0,
+    tipY: 0,
+    primaryValues: [],
+    secondaryValues: [],
+    primaryLabel: "Total",
+    secondaryLabel: "User",
+    primaryColor: "#52a8ff",
+    secondaryColor: "#0ac7b4",
+    primaryHex: 0x52a8ff,
+    secondaryHex: 0x0ac7b4,
+    formatVal: (v) => formatPercent(v),
   }
 
-  const shouldDrawCores = showCores && inner.columns >= 62 && inner.rows >= 4
-  const [graphArea, coresArea]: readonly [Rect, Rect] = shouldDrawCores
-    ? split2(inner, "columns", -3, -2, 2)
-    : [inner, EMPTY_RECT]
+  let dieHover = { hoveredCore: -1, hoveredUsage: 0 }
 
-  // Graph area: top rows = Y axis + Braille gradient area graph, bottom row = usr/sys/idle legend.
-  const [chartRow, legendRow]: readonly [Rect, Rect] =
-    graphArea.rows >= 3
-      ? split2(graphArea, "rows", -1, 1)
-      : [graphArea, EMPTY_RECT]
+  function syncCoreTransitions(frame: Frame, cores: readonly { readonly usage: number }[]): number[] {
+    if (coreTransitions.length !== cores.length) {
+      coreTransitions = cores.map((c) => createTransition(c.usage, { duration: 450 }))
+    }
+    const smoothed: number[] = []
+    for (let i = 0; i < cores.length; i++) {
+      const tr = coreTransitions[i]
+      const target = cores[i]?.usage ?? 0
+      if (tr) {
+        tr.to(target)
+        smoothed.push(tr.update(frame))
+      } else {
+        smoothed.push(target)
+      }
+    }
+    return smoothed
+  }
 
-  const axisW = 4
-  if (chartRow.columns > axisW + 2 && chartRow.rows >= 1) {
-    const [axisRect, plotRect] = split2(chartRow, "columns", axisW, -1, 1)
-    const axisStyle = panelStyle(palette, { fg: palette.muted })
-    text(frame, axisRect.x, axisRect.y, "100%", axisStyle)
-    if (axisRect.rows >= 3) {
-      text(frame, axisRect.x, axisRect.y + Math.floor(axisRect.rows / 2), " 50%", axisStyle)
+  function drawHeader(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
+    const snap = state.snapshot
+    const pulse = 0.5 + 0.5 * Math.sin(frame.time / 450)
+    const dotColor = state.paused ? palette.mid : pulse > 0.3 ? palette.low : palette.accent
+
+    let x = rect.x + 2
+    x = text(frame, x, rect.y, "● ", bgStyle(palette, { fg: dotColor, bold: true }))
+    x = text(frame, x, rect.y, "tuitop", bgStyle(palette, { fg: palette.fg, bold: true })) + 2
+    x = text(frame, x, rect.y, snap.hostname, bgStyle(palette, { fg: palette.accent, bold: true })) + 1
+
+    const meta = `${snap.platform}/${snap.arch} · ${snap.cpu.model} (${snap.cpu.coreCount}c)`
+    const badge = headerStatusBadge(state, palette)
+    const rightMeta = `up ${formatUptime(snap.uptimeSeconds)}  load ${snap.cpu.load1.toFixed(2)} ${snap.cpu.load5.toFixed(2)} ${snap.cpu.load15.toFixed(2)}  `
+    const themeTag = ` [${palette.name}]`
+
+    const rightW = widthOf(rightMeta) + widthOf(badge.label) + widthOf(themeTag) + 2
+    const availMeta = rect.x + rect.columns - x - rightW - 2
+    if (availMeta > 10) {
+      text(frame, x, rect.y, truncate(meta, availMeta), bgStyle(palette, { fg: palette.muted }))
     }
-    if (axisRect.rows >= 2) {
-      text(frame, axisRect.x, axisRect.y + axisRect.rows - 1, "  0%", axisStyle)
+
+    let rx = rect.x + rect.columns - 2
+    const themeW = widthOf(themeTag)
+    if (rx - themeW > x) {
+      rx -= themeW
+      text(frame, rx, rect.y, themeTag, bgStyle(palette, { fg: palette.faint }))
     }
-    drawBrailleAreaGraph(frame, plotRect, state.history.cpu, palette, {
-      min: 0,
-      max: 1,
-      showGrid: true,
+    const badgeW = widthOf(badge.label)
+    if (rx - badgeW > x) {
+      rx -= badgeW
+      text(frame, rx, rect.y, badge.label, { bg: badge.bg, fg: badge.fg, bold: true })
+    }
+    const metaW = widthOf(rightMeta)
+    if (rx - metaW > x) {
+      rx -= metaW
+      text(frame, rx, rect.y, rightMeta, bgStyle(palette, { fg: palette.muted }))
+    }
+  }
+
+  function drawFooter(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
+    const keyStyle = bgStyle(palette, { fg: palette.accent, bold: true })
+    const labelStyle = bgStyle(palette, { fg: palette.faint })
+
+    const hints = footerHints(state)
+
+    const statusText = state.statusMessage
+    const statusWidth = statusText.length > 0 ? widthOf(statusText) + 3 : 0
+    const maxHintX = rect.x + rect.columns - statusWidth - 2
+
+    let x = rect.x + 2
+    for (let i = 0; i < hints.length; i++) {
+      const pair = hints[i]
+      if (!pair) {
+        continue
+      }
+      const w = widthOf(pair[0]) + 1 + widthOf(pair[1]) + 2
+      if (x + w > maxHintX) {
+        break
+      }
+      x = text(frame, x, rect.y, pair[0], keyStyle)
+      x = text(frame, x, rect.y, ` ${pair[1]}  `, labelStyle)
+    }
+
+    if (statusText.length > 0) {
+      drawRightText(
+        frame,
+        { x: rect.x, y: rect.y, columns: rect.columns - 2, rows: 1 },
+        rect.y,
+        statusText,
+        bgStyle(palette, { fg: statusColor(state.statusKind, palette) }),
+      )
+    }
+  }
+
+  function drawMiniSparkCurve(
+    rect: Rect,
+    left: number,
+    values: readonly number[],
+    min: number,
+    max: number,
+    colorHex: number,
+    palette: Palette,
+  ): void {
+    const width = rect.x + rect.columns - 2 - left
+    const top = (rect.y + 2) * 2
+    const height = (rect.y + rect.rows - 1) * 2 - top
+    if (width < 6 || height < 4) {
+      return
+    }
+    const span = Math.max(1e-6, max - min)
+    for (let x = 0; x < width; x++) {
+      const back = ((width - 1 - x) / Math.max(1, width - 1)) * Math.min(40, Math.max(1, values.length - 1))
+      const val = sampleHistory(values, back)
+      const norm = clamp((val - min) / span, 0, 1)
+      curveHeights[x] = top + height - 1 - norm * (height - 2)
+    }
+    surface.curve(left, top, width, height, curveHeights, colorHex, 0.44, palette.whiteHex, Math.min(8, width >> 2))
+    const endY = curveHeights[width - 1] ?? top + height - 1
+    surface.glow(left + width - 1, endY, 3.2, colorHex, 0.6, {
+      left: rect.x + 1,
+      top: rect.y * 2 + 1,
+      right: rect.x + rect.columns - 1,
+      bottom: (rect.y + rect.rows) * 2 - 1,
     })
   }
 
-  if (legendRow.rows > 0) {
-    let lx = legendRow.x
-    const maxX = legendRow.x + legendRow.columns
-    const writeStat = (label: string, val: string, fg: Color) => {
-      if (lx + label.length + val.length + 2 > maxX) {
-        return
-      }
-      lx = text(frame, lx, legendRow.y, `${label} `, panelStyle(palette, { fg: palette.muted }))
-      lx = text(frame, lx, legendRow.y, `${val}  `, panelStyle(palette, { fg, bold: true }))
-    }
-    writeStat("tot", formatPercent(cpu.total), loadColor(cpu.total, palette))
-    writeStat("usr", formatPercent(cpu.user), palette.low)
-    writeStat("sys", formatPercent(cpu.sys), palette.mid)
-    writeStat("idle", formatPercent(cpu.idle), palette.muted)
-  }
+  function drawKpiRowPixels(
+    frame: Frame,
+    rects: readonly [Rect, Rect, Rect, Rect],
+    state: AppState,
+    palette: Palette,
+  ): {
+    readonly cpuVal: number
+    readonly memUsedGiB: number
+    readonly memRatio: number
+    readonly rxVal: number
+    readonly loadVal: number
+  } {
+    const snap = state.snapshot
+    const [cpuCard, memCard, netCard, diskCard] = rects
 
-  // Per-core meter grid on the right side, balanced evenly across columns.
-  if (shouldDrawCores && coresArea.columns >= 18 && coresArea.rows >= 2) {
-    const coreCount = cpu.cores.length
-    const colsPerGrid = chooseCoreGridColumns(coreCount, coresArea.rows, coresArea.columns)
-    const rowsPerCol = Math.min(coresArea.rows, Math.ceil(coreCount / colsPerGrid))
-    const colSpecs = Array.from({ length: colsPerGrid }, () => -1)
-    const gridCols = split(coresArea, "columns", colSpecs, 2)
-    const maxVisible = rowsPerCol * colsPerGrid
+    cpuShown.to(snap.cpu.total * 100)
+    const cpuVal = cpuShown.update(frame)
+    const cpuColorHex = loadHex(snap.cpu.total, palette)
 
-    for (let i = 0; i < Math.min(coreCount, maxVisible); i++) {
-      const core = cpu.cores[i]
-      if (!core) {
+    const memRatio = snap.memory.totalBytes > 0 ? clamp(snap.memory.usedBytes / snap.memory.totalBytes, 0, 1) : 0
+    memShown.to(snap.memory.usedBytes / (1024 * 1024 * 1024))
+    const memUsedGiB = memShown.update(frame)
+
+    rxShown.to(snap.network.rxBytesPerSec)
+    const rxVal = rxShown.update(frame)
+
+    loadShown.to(snap.cpu.load1)
+    const loadVal = loadShown.update(frame)
+
+    // 1. CPU KPI Card
+    surface.card(cpuCard, palette, cpuColorHex)
+    const cpuStr = `${cpuVal.toFixed(1)}%`
+    const cpuDigitsW = surface.digits(cpuCard.x + 2, (cpuCard.y + 2) * 2 + 1, cpuStr, palette.whiteHex)
+    drawMiniSparkCurve(cpuCard, cpuCard.x + 4 + cpuDigitsW, state.history.cpu, 0, 1, cpuColorHex, palette)
+
+    // 2. Memory KPI Card
+    const memColorHex = loadHex(memRatio, palette)
+    surface.card(memCard, palette, memColorHex)
+    const memStr = `${memUsedGiB.toFixed(1)}G`
+    const memDigitsW = surface.digits(memCard.x + 2, (memCard.y + 2) * 2, memStr, palette.whiteHex)
+    drawMiniSparkCurve(memCard, memCard.x + 4 + memDigitsW, state.history.mem, 0, 1, memColorHex, palette)
+    const denom = Math.max(1, snap.memory.totalBytes)
+    surface.segmentedBar(
+      memCard.x + 2,
+      (memCard.y + memCard.rows - 1) * 2,
+      memCard.columns - 4,
+      [
+        { share: snap.memory.appBytes / denom, color: palette.memAppHex },
+        { share: snap.memory.wiredBytes / denom, color: palette.memWiredHex },
+        { share: snap.memory.compressedBytes / denom, color: palette.memCompressedHex },
+        { share: Math.min(snap.memory.cachedBytes, snap.memory.freeBytes) / denom, color: palette.memCachedHex },
+      ],
+      palette.raisedHex,
+    )
+
+    // 3. Network KPI Card with live packet flow comets!
+    surface.card(netCard, palette, palette.netRxHex)
+    const rateKpi = formatCompactKpiRate(rxVal)
+    surface.digits(netCard.x + 2, (netCard.y + 2) * 2, rateKpi.num, palette.whiteHex)
+    surface.drawPacketFlow(netCard, snap.network.rxBytesPerSec, snap.network.txBytesPerSec, frame.delta || 33, palette)
+
+    // 4. Storage & Load KPI Card
+    surface.card(diskCard, palette, palette.diskHex)
+    const disks = snap.disks.slice(0, 2)
+    for (let i = 0; i < disks.length; i++) {
+      const d = disks[i]
+      if (!d) {
         continue
       }
-      const gridColIdx = Math.floor(i / rowsPerCol)
-      const rowIdx = i % rowsPerCol
-      const colRect = gridCols[gridColIdx]
-      if (!colRect || colRect.columns < 12) {
-        continue
-      }
-      const y = colRect.y + rowIdx
-      const label = `C${String(core.id).padStart(2, "0")}`
-      const pctText = padLeft(`${Math.round(core.usage * 100)}%`, 4)
-      const meterW = colRect.columns - 4 - 5
-      text(frame, colRect.x, y, label, panelStyle(palette, { fg: palette.muted }))
-      if (meterW >= 3) {
-        drawMeter(
-          frame,
-          { x: colRect.x + 4, y, columns: meterW, rows: 1 },
-          core.usage,
-          {
-            style: { fg: loadColor(core.usage, palette), bg: palette.surfacePanel.bg },
-            track: { fg: palette.subtle, bg: palette.surfacePanel.bg },
-          },
+      const barY = (diskCard.y + 3 + i * 2) * 2
+      if (barY < (diskCard.y + diskCard.rows) * 2 - 1) {
+        surface.hBar(
+          diskCard.x + 2,
+          barY,
+          diskCard.columns - 4,
+          d.ratio,
+          d.ratio >= 0.85 ? palette.highHex : palette.diskHex,
+          palette.raisedHex,
+          palette.panelHex,
         )
       }
-      text(
-        frame,
-        colRect.x + colRect.columns - 4,
-        y,
-        pctText,
-        panelStyle(palette, { fg: loadColor(core.usage, palette) }),
-      )
     }
-  }
-}
 
-function drawMemoryPanel(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
-  const mem = state.snapshot.memory
-  const ratio = mem.totalBytes > 0 ? clamp(mem.usedBytes / mem.totalBytes, 0, 1) : 0
-  const inner = drawPanel(frame, rect, `MEMORY · ${formatPercent(ratio)}`, palette)
-  if (inner.columns < 16 || inner.rows < 2) {
-    return
+    return { cpuVal, memUsedGiB, memRatio, rxVal, loadVal }
   }
 
-  let y = inner.y
-  const endY = inner.y + inner.rows
+  function drawKpiRowText(
+    frame: Frame,
+    rects: readonly [Rect, Rect, Rect, Rect],
+    state: AppState,
+    palette: Palette,
+    kpi: { readonly memRatio: number; readonly loadVal: number },
+  ): void {
+    const snap = state.snapshot
+    const [cpuCard, memCard, netCard, diskCard] = rects
+    const muted = panelStyle(palette, { fg: palette.muted })
+    const faint = panelStyle(palette, { fg: palette.faint })
+    const bold = panelStyle(palette, { fg: palette.fg, bold: true })
 
-  // Row 0: Used / Total + Percentage
-  text(
-    frame,
-    inner.x,
-    y,
-    truncate(`${formatBytes(mem.usedBytes)} / ${formatBytes(mem.totalBytes)}`, inner.columns - 7),
-    panelStyle(palette, { fg: palette.fg, bold: true }),
-  )
-  drawRightText(
-    frame,
-    inner,
-    y,
-    formatPercent(ratio),
-    panelStyle(palette, { fg: loadColor(ratio, palette), bold: true }),
-  )
-  y += 1
-
-  // Row 1: Segmented Memory Bar
-  if (y < endY) {
-    const denom = Math.max(1, mem.totalBytes)
-    drawSegmentedBar(
-      frame,
-      { x: inner.x, y, columns: inner.columns, rows: 1 },
-      [
-        { share: mem.appBytes / denom, fg: palette.memApp },
-        { share: mem.wiredBytes / denom, fg: palette.memWired },
-        { share: mem.compressedBytes / denom, fg: palette.memCompressed },
-        { share: Math.min(mem.cachedBytes, mem.freeBytes) / denom, fg: palette.memCached },
-      ],
-      palette.panel,
-      palette.subtle,
-    )
-    y += 1
-  }
-
-  // Breakdown rows
-  const drawMemPair = (
-    rowY: number,
-    leftLabel: string,
-    leftBytes: number,
-    leftColor: Color,
-    rightLabel: string,
-    rightBytes: number,
-    rightColor: Color,
-  ) => {
-    const [leftCol, rightCol] = split2({ x: inner.x, y: rowY, columns: inner.columns, rows: 1 }, "columns", -1, -1, 2)
-    text(frame, leftCol.x, rowY, "■ ", panelStyle(palette, { fg: leftColor }))
-    text(frame, leftCol.x + 2, rowY, leftLabel, panelStyle(palette, { fg: palette.muted }))
-    drawRightText(frame, leftCol, rowY, formatBytesCompact(leftBytes), panelStyle(palette, { fg: palette.fg }))
-
-    if (rightCol.columns >= 10) {
-      text(frame, rightCol.x, rowY, "■ ", panelStyle(palette, { fg: rightColor }))
-      text(frame, rightCol.x + 2, rowY, rightLabel, panelStyle(palette, { fg: palette.muted }))
-      drawRightText(frame, rightCol, rowY, formatBytesCompact(rightBytes), panelStyle(palette, { fg: palette.fg }))
-    }
-  }
-
-  if (y < endY) {
-    drawMemPair(y, "App", mem.appBytes, palette.memApp, "Wired", mem.wiredBytes, palette.memWired)
-    y += 1
-  }
-  if (y < endY) {
-    drawMemPair(y, "Comp", mem.compressedBytes, palette.memCompressed, "Cache", mem.cachedBytes, palette.memCached)
-    y += 1
-  }
-  if (y < endY && mem.swapTotalBytes > 0) {
-    const swapRatio = clamp(mem.swapUsedBytes / mem.swapTotalBytes, 0, 1)
-    text(frame, inner.x, y, "Swap", panelStyle(palette, { fg: palette.muted }))
+    // 1. CPU labels
+    text(frame, cpuCard.x + 2, cpuCard.y + 1, "CPU", bold, cpuCard)
     drawRightText(
       frame,
-      inner,
-      y,
-      `${formatBytesCompact(mem.swapUsedBytes)} / ${formatBytesCompact(mem.swapTotalBytes)}`,
-      panelStyle(palette, { fg: loadColor(swapRatio, palette) }),
+      { x: cpuCard.x, y: cpuCard.y + 1, columns: cpuCard.columns - 2, rows: 1 },
+      cpuCard.y + 1,
+      `usr ${Math.round(snap.cpu.user * 100)}%  sys ${Math.round(snap.cpu.sys * 100)}%`,
+      faint,
     )
-    y += 1
-  }
 
-  // Remaining rows: Memory history sparkline
-  if (y < endY) {
-    drawSparkline(
-      frame,
-      { x: inner.x, y, columns: inner.columns, rows: endY - y },
-      state.history.mem,
-      {
-        min: 0,
-        max: 1,
-        style: { fg: loadColor(ratio, palette), bg: palette.surfacePanel.bg },
-      },
-    )
-  }
-}
-
-function drawDisksPanel(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
-  const inner = drawPanel(frame, rect, "DISKS", palette)
-  if (inner.columns < 16 || inner.rows < 1) {
-    return
-  }
-
-  const disks = state.snapshot.disks
-  if (disks.length === 0) {
-    text(frame, inner.x, inner.y, "No mounted local volumes", panelStyle(palette, { fg: palette.muted }))
-    return
-  }
-
-  const visibleDisks = disks.slice(0, inner.rows)
-  const formattedStats = visibleDisks.map(
-    (disk) =>
-      `${formatBytesCompact(disk.usedBytes)}/${formatBytesCompact(disk.totalBytes)} ${padLeft(`${Math.round(disk.ratio * 100)}%`, 3)}`,
-  )
-  const statW = formattedStats.reduce((maxW, s) => Math.max(maxW, widthOf(s)), 0)
-  const labelW = Math.min(13, Math.max(6, Math.floor(inner.columns * 0.3)))
-  const meterW = inner.columns - labelW - statW - 2
-
-  for (let i = 0; i < visibleDisks.length; i++) {
-    const disk = visibleDisks[i]
-    const stat = formattedStats[i] ?? ""
-    if (!disk) {
-      continue
-    }
-    const y = inner.y + i
-
+    // 2. Memory labels
+    text(frame, memCard.x + 2, memCard.y + 1, "Memory", bold, memCard)
     text(
       frame,
-      inner.x,
-      y,
-      truncate(disk.label, labelW),
-      panelStyle(palette, { fg: palette.fg }),
-    )
-    if (meterW >= 4) {
-      drawMeter(
-        frame,
-        { x: inner.x + labelW + 1, y, columns: meterW, rows: 1 },
-        disk.ratio,
-        {
-          style: { fg: disk.ratio >= 0.85 ? palette.high : palette.disk, bg: palette.surfacePanel.bg },
-          track: { fg: palette.subtle, bg: palette.surfacePanel.bg },
-        },
-      )
-    }
-    drawRightText(frame, inner, y, stat, panelStyle(palette, { fg: palette.muted }))
-  }
-}
-
-function drawNetworkPanel(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
-  const net = state.snapshot.network
-  const peakRx = state.history.netRx.reduce((m, v) => (v > m ? v : m), 0)
-  const peakTx = state.history.netTx.reduce((m, v) => (v > m ? v : m), 0)
-  const peak = Math.max(peakRx, peakTx)
-  const peakSuffix = peak > 0 ? ` · max ${formatRate(peak)}` : ""
-  const inner = drawPanel(frame, rect, `NETWORK · ${net.interfaceName}${peakSuffix}`, palette)
-  if (inner.columns < 16 || inner.rows < 2) {
-    return
-  }
-
-  const rxLabel = `▼ ${formatRate(net.rxBytesPerSec)}`
-  const txLabel = `▲ ${formatRate(net.txBytesPerSec)}`
-
-  text(frame, inner.x, inner.y, rxLabel, panelStyle(palette, { fg: palette.netRx, bold: true }))
-  drawRightText(frame, inner, inner.y, txLabel, panelStyle(palette, { fg: palette.netTx, bold: true }))
-
-  let graphY = inner.y + 1
-  if (inner.rows >= 4) {
-    text(
-      frame,
-      inner.x,
-      graphY,
-      `rx ${formatBytes(net.rxTotalBytes)}`,
-      panelStyle(palette, { fg: palette.muted }),
+      memCard.x + 9,
+      memCard.y + 1,
+      `/ ${formatBytesCompact(snap.memory.totalBytes)}`,
+      faint,
+      memCard,
     )
     drawRightText(
       frame,
-      inner,
-      graphY,
-      `tx ${formatBytes(net.txTotalBytes)}`,
-      panelStyle(palette, { fg: palette.muted }),
+      { x: memCard.x, y: memCard.y + 1, columns: memCard.columns - 2, rows: 1 },
+      memCard.y + 1,
+      formatPercent(kpi.memRatio, 0),
+      panelStyle(palette, { fg: loadColor(kpi.memRatio, palette), bold: true }),
     )
-    graphY += 1
-  }
 
-  const graphRows = inner.y + inner.rows - graphY
-  if (graphRows >= 2) {
-    drawDualNetGraph(
+    // 3. Network labels
+    text(frame, netCard.x + 2, netCard.y + 1, "Network", bold, netCard)
+    text(frame, netCard.x + 10, netCard.y + 1, snap.network.interfaceName, faint, netCard)
+    drawRightText(
       frame,
-      { x: inner.x, y: graphY, columns: inner.columns, rows: graphRows },
-      state.history.netRx,
-      state.history.netTx,
-      palette,
+      { x: netCard.x, y: netCard.y + 1, columns: netCard.columns - 2, rows: 1 },
+      netCard.y + 1,
+      `▲ ${formatRate(snap.network.txBytesPerSec)}`,
+      panelStyle(palette, { fg: palette.netTx }),
     )
-  } else if (graphRows === 1) {
-    drawSparkline(
+    if (netCard.columns >= 26) {
+      drawRightText(
+        frame,
+        { x: netCard.x, y: netCard.y + 2, columns: netCard.columns - 2, rows: 1 },
+        netCard.y + 2,
+        `rx ${formatBytesCompact(snap.network.rxTotalBytes)}`,
+        faint,
+      )
+      drawRightText(
+        frame,
+        { x: netCard.x, y: netCard.y + 3, columns: netCard.columns - 2, rows: 1 },
+        netCard.y + 3,
+        `tx ${formatBytesCompact(snap.network.txTotalBytes)}`,
+        faint,
+      )
+    }
+
+    // 4. Storage & Load labels
+    text(frame, diskCard.x + 2, diskCard.y + 1, "Storage", bold, diskCard)
+    drawRightText(
       frame,
-      { x: inner.x, y: graphY, columns: inner.columns, rows: 1 },
-      state.history.netRx,
-      { style: { fg: palette.netRx, bg: palette.surfacePanel.bg } },
+      { x: diskCard.x, y: diskCard.y + 1, columns: diskCard.columns - 2, rows: 1 },
+      diskCard.y + 1,
+      `load ${kpi.loadVal.toFixed(2)}`,
+      muted,
     )
-  }
-}
-
-function drawCompactVitalsPanel(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
-  const mem = state.snapshot.memory
-  const net = state.snapshot.network
-  const disk = state.snapshot.disks[0]
-  const memRatio = mem.totalBytes > 0 ? clamp(mem.usedBytes / mem.totalBytes, 0, 1) : 0
-  const inner = drawPanel(frame, rect, "MEM / DISK / NET", palette)
-  if (inner.columns < 16 || inner.rows < 2) {
-    return
-  }
-
-  let y = inner.y
-  const endY = inner.y + inner.rows
-  text(
-    frame,
-    inner.x,
-    y,
-    `MEM ${formatBytesCompact(mem.usedBytes)}/${formatBytesCompact(mem.totalBytes)}`,
-    panelStyle(palette, { fg: palette.fg, bold: true }),
-  )
-  drawRightText(frame, inner, y, formatPercent(memRatio, 0), panelStyle(palette, { fg: loadColor(memRatio, palette), bold: true }))
-  y += 1
-
-  if (y < endY) {
-    drawMeter(frame, { x: inner.x, y, columns: inner.columns, rows: 1 }, memRatio, {
-      style: { fg: loadColor(memRatio, palette), bg: palette.surfacePanel.bg },
-      track: { fg: palette.subtle, bg: palette.surfacePanel.bg },
-    })
-    y += 1
+    const disks = snap.disks.slice(0, 2)
+    for (let i = 0; i < disks.length; i++) {
+      const d = disks[i]
+      if (!d) {
+        continue
+      }
+      const rowY = diskCard.y + 2 + i * 2
+      if (rowY >= diskCard.y + diskCard.rows - 1) {
+        break
+      }
+      text(frame, diskCard.x + 2, rowY, truncate(d.label, diskCard.columns - 14), muted, diskCard)
+      drawRightText(
+        frame,
+        { x: diskCard.x, y: rowY, columns: diskCard.columns - 2, rows: 1 },
+        rowY,
+        `${formatBytesCompact(d.usedBytes)}/${formatBytesCompact(d.totalBytes)}`,
+        faint,
+      )
+    }
   }
 
-  if (y < endY && disk) {
-    text(
-      frame,
-      inner.x,
-      y,
-      truncate(`DSK ${disk.label}`, inner.columns - 6),
-      panelStyle(palette, { fg: palette.muted }),
-    )
-    drawRightText(frame, inner, y, `${Math.round(disk.ratio * 100)}%`, panelStyle(palette, { fg: palette.disk }))
-    y += 1
-  }
+  function drawMainChartPixels(
+    frame: Frame,
+    rect: Rect,
+    state: AppState,
+    palette: Palette,
+  ): void {
+    const mode = state.chartMode
+    const accentHex = chartAccentHex(mode, palette)
+    surface.card(rect, palette, accentHex)
 
-  if (y < endY) {
-    text(frame, inner.x, y, `▼${formatRate(net.rxBytesPerSec)}`, panelStyle(palette, { fg: palette.netRx }))
-    drawRightText(frame, inner, y, `▲${formatRate(net.txBytesPerSec)}`, panelStyle(palette, { fg: palette.netTx }))
-  }
-}
+    plot.left = rect.x + 7
+    plot.width = rect.columns - 9
+    plot.top = (rect.y + 3) * 2
+    plot.height = (rect.rows - 5) * 2
+    plot.hoverAt = -1
 
-function sortBadge(key: SortKey, dir: "asc" | "desc"): string {
-  const arrow = dir === "desc" ? "▼" : "▲"
-  return `${key.toUpperCase()} ${arrow}`
-}
+    if (plot.width < 8 || plot.height < 6) {
+      plot.width = 0
+      return
+    }
 
-function headerLabel(label: string, key: SortKey, activeKey: SortKey, dir: "asc" | "desc"): string {
-  if (key !== activeKey) {
-    return label
-  }
-  return `${label}${dir === "desc" ? "▼" : "▲"}`
-}
+    if (mode === "net") {
+      plot.primaryValues = state.history.netRx
+      plot.secondaryValues = state.history.netTx
+      plot.primaryLabel = "RX"
+      plot.secondaryLabel = "TX"
+      plot.primaryColor = palette.netRx
+      plot.secondaryColor = palette.netTx
+      plot.primaryHex = palette.netRxHex
+      plot.secondaryHex = palette.netTxHex
+      plot.formatVal = formatRate
+      const maxRx = state.history.netRx.reduce((m, v) => (v > m ? v : m), 4096)
+      const maxTx = state.history.netTx.reduce((m, v) => (v > m ? v : m), 4096)
+      netPeakScale.to(Math.max(maxRx, maxTx, 8192) * 1.15)
+      plot.peak = Math.max(8192, netPeakScale.update(frame))
+    } else if (mode === "mem") {
+      plot.primaryValues = state.history.mem
+      plot.secondaryValues = state.history.memApp
+      plot.primaryLabel = "Used"
+      plot.secondaryLabel = "App"
+      plot.primaryColor = palette.memCached
+      plot.secondaryColor = palette.memApp
+      plot.primaryHex = palette.memCachedHex
+      plot.secondaryHex = palette.memAppHex
+      plot.formatVal = (v) => formatPercent(v)
+      plot.peak = 1
+    } else {
+      plot.primaryValues = state.history.cpu
+      plot.secondaryValues = state.history.cpuUser
+      plot.primaryLabel = "Total"
+      plot.secondaryLabel = "User"
+      plot.primaryColor = palette.accent
+      plot.secondaryColor = palette.netRx
+      plot.primaryHex = palette.accentHex
+      plot.secondaryHex = palette.cyanHex
+      plot.formatVal = (v) => formatPercent(v)
+      plot.peak = 1
+    }
 
-function drawProcessesPanel(
-  frame: Frame,
-  rect: Rect,
-  state: AppState,
-  palette: Palette,
-  visible: readonly ProcessInfo[],
-  callbacks: ViewCallbacks,
-): void {
-  const countLabel = processCountLabel(state, visible.length)
-
-  const title = `PROCESSES · ${countLabel} · ${sortBadge(state.sortKey, state.sortDir)}`
-  const inner = drawPanel(frame, rect, title, palette, state.modal === "none")
-  if (inner.columns < 24 || inner.rows < 3) {
-    return
-  }
-
-  const showFilterRow = state.filterActive || state.filter.length > 0
-  const [filterRect, tableRect]: readonly [Rect, Rect] = showFilterRow
-    ? split2(inner, "rows", 1, -1)
-    : [EMPTY_RECT, inner]
-
-  const wide = tableRect.columns >= 68
-  const columns = buildProcessColumns(state, wide)
-
-  const rows: readonly TableRow[] = visible.map((proc) => {
-    const id = processRowId(proc, state.groupByApp)
-    if (state.groupByApp) {
-      return {
-        value: id,
-        cells: [
-          String(proc.processCount),
-          proc.appGroup,
-          proc.cpu.toFixed(1),
-          proc.mem.toFixed(1),
-          formatBytesCompact(proc.rssBytes),
-        ],
+    // Horizontal subtle pixel gridlines at 25%, 50%, 75%.
+    for (let g = 1; g <= 3; g++) {
+      const gy = plot.top + Math.round((plot.height * g) / 4)
+      for (let x = plot.left; x < plot.left + plot.width; x += 2) {
+        surface.dot(x, gy, palette.gridHex, 0.9)
       }
     }
-    if (wide) {
+
+    const levelOf = (val: number) =>
+      plot.top + plot.height - clamp(val / Math.max(1e-6, plot.peak), 0, 1) * (plot.height - 1)
+
+    const sampleSpan = Math.min(Math.max(1, plot.primaryValues.length - 1), Math.max(12, plot.width - 1))
+    for (let x = 0; x < plot.width; x++) {
+      const back = ((plot.width - 1 - x) / Math.max(1, plot.width - 1)) * sampleSpan
+      curveHeights[x] = levelOf(sampleHistory(plot.primaryValues, back))
+    }
+    surface.curve(
+      plot.left,
+      plot.top,
+      plot.width,
+      plot.height,
+      curveHeights,
+      plot.primaryHex,
+      0.4,
+      palette.whiteHex,
+      Math.min(8, plot.width >> 3),
+    )
+
+    for (let x = 0; x < plot.width; x++) {
+      const back = ((plot.width - 1 - x) / Math.max(1, plot.width - 1)) * sampleSpan
+      curveHeights[x] = levelOf(sampleHistory(plot.secondaryValues, back))
+    }
+    surface.curve(
+      plot.left,
+      plot.top,
+      plot.width,
+      plot.height,
+      curveHeights,
+      plot.secondaryHex,
+      0.32,
+      palette.whiteHex,
+      Math.min(8, plot.width >> 3),
+    )
+
+    const clip: PixelClip = {
+      left: plot.left,
+      top: plot.top,
+      right: plot.left + plot.width,
+      bottom: plot.top + plot.height,
+    }
+
+    // Pulsing live beacon on the leading right edge.
+    plot.edgeY = levelOf(sampleHistory(plot.primaryValues, 0))
+    const pulseR = 3.5 + 1.8 * Math.sin(frame.time / 320)
+    surface.glow(plot.left + plot.width - 1, plot.edgeY, pulseR, plot.primaryHex, 0.82, clip)
+
+    // Mouse hover scrubbing crosshair + floating glass tooltip backdrop.
+    const ptr = frame.pointer
+    const at = ptr.x - plot.left
+    if (
+      ptr.x >= 0 &&
+      at >= 0 &&
+      at < plot.width &&
+      ptr.y * 2 >= plot.top &&
+      ptr.y * 2 < plot.top + plot.height
+    ) {
+      plot.hoverAt = at
+      const back = ((plot.width - 1 - at) / Math.max(1, plot.width - 1)) * sampleSpan
+      plot.hoverPrimaryY = levelOf(sampleHistory(plot.primaryValues, back))
+      plot.hoverSecondaryY = levelOf(sampleHistory(plot.secondaryValues, back))
+      surface.glow(plot.left + at, plot.hoverPrimaryY, 4, palette.whiteHex, 0.45, clip)
+      surface.glow(plot.left + at, plot.hoverSecondaryY, 3.5, palette.whiteHex, 0.35, clip)
+
+      const tipW = 24
+      plot.tipX = at + tipW + 4 < plot.width ? plot.left + at + 3 : Math.max(plot.left, plot.left + at - tipW - 2)
+      plot.tipY = clamp(Math.floor(plot.hoverPrimaryY / 2) - 2, rect.y + 3, rect.y + rect.rows - 5)
+      surface.block(plot.tipX, plot.tipY * 2, plot.tipX + tipW, (plot.tipY + 3) * 2, palette.raisedHex)
+    }
+  }
+
+  function drawMainChartText(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
+    const bold = panelStyle(palette, { fg: palette.fg, bold: true })
+    const faint = panelStyle(palette, { fg: palette.faint })
+    const muted = panelStyle(palette, { fg: palette.muted })
+
+    let tx = rect.x + 2
+    tx = text(frame, tx, rect.y + 1, chartModeLabel(state.chartMode), bold, rect) + 2
+
+    // Mode tabs [1] CPU  [2] NET  [3] MEM
+    const modes: readonly (readonly [string, ChartMode, string])[] = [
+      ["1", "cpu", "CPU"],
+      ["2", "net", "NET"],
+      ["3", "mem", "MEM"],
+    ]
+    for (let i = 0; i < modes.length; i++) {
+      const m = modes[i]
+      if (!m || tx + 8 > rect.x + rect.columns - 20) {
+        continue
+      }
+      const active = state.chartMode === m[1]
+      const style: StyleInput = active
+        ? { bg: palette.accentBg, fg: palette.accentFg, bold: true }
+        : panelStyle(palette, { fg: palette.faint })
+      tx = text(frame, tx, rect.y + 1, ` ${m[0]}:${m[2]} `, style, rect) + 1
+    }
+
+    // Legend on top right
+    const legendStr = `● ${plot.primaryLabel}  ● ${plot.secondaryLabel}`
+    const legendX = rect.x + rect.columns - widthOf(legendStr) - 2
+    if (legendX > tx + 1) {
+      let lx = legendX
+      lx = text(frame, lx, rect.y + 1, "● ", panelStyle(palette, { fg: plot.primaryColor }))
+      lx = text(frame, lx, rect.y + 1, `${plot.primaryLabel}  `, muted)
+      lx = text(frame, lx, rect.y + 1, "● ", panelStyle(palette, { fg: plot.secondaryColor }))
+      text(frame, lx, rect.y + 1, plot.secondaryLabel, muted)
+    }
+
+    if (plot.width <= 0) {
+      return
+    }
+
+    // Y-axis ticks
+    const topLabel = state.chartMode === "net" ? formatCompactKpiRate(plot.peak).num : "100%"
+    const midLabel = state.chartMode === "net" ? formatCompactKpiRate(plot.peak * 0.5).num : "50%"
+    text(frame, rect.x + 2, rect.y + 3, padLeft(topLabel, 4), faint)
+    if (rect.rows >= 8) {
+      text(frame, rect.x + 2, rect.y + 3 + Math.floor((rect.rows - 5) / 2), padLeft(midLabel, 4), faint)
+    }
+    text(frame, rect.x + 2, rect.y + rect.rows - 3, padLeft("0", 4), faint)
+
+    // Bottom hint / sample span
+    const windowSec = Math.round((Math.min(plot.width, state.history.cpu.length) * state.intervalMs) / 1000)
+    text(frame, plot.left, rect.y + rect.rows - 2, `-${windowSec}s`, faint)
+    drawRightText(
+      frame,
+      { x: plot.left, y: rect.y + rect.rows - 2, columns: plot.width, rows: 1 },
+      rect.y + rect.rows - 2,
+      plot.hoverAt >= 0 ? "scrubbing" : "now (hover chart to inspect)",
+      faint,
+    )
+
+    // Glowing leading-edge dot
+    surface.mark(frame, plot.left + plot.width - 1, Math.floor(plot.edgeY / 2), 0x25cf, palette.whiteHex)
+
+    if (plot.hoverAt < 0) {
+      return
+    }
+
+    // Vertical hairline and curve intersection markers
+    const startRow = Math.floor(plot.top / 2)
+    const endRow = Math.floor((plot.top + plot.height) / 2)
+    for (let row = startRow; row < endRow; row++) {
+      surface.mark(frame, plot.left + plot.hoverAt, row, 0x2502, palette.mutedHex)
+    }
+    surface.mark(frame, plot.left + plot.hoverAt, Math.floor(plot.hoverPrimaryY / 2), 0x25cf, palette.whiteHex)
+    surface.mark(frame, plot.left + plot.hoverAt, Math.floor(plot.hoverSecondaryY / 2), 0x25cf, palette.whiteHex)
+
+    // Floating glass tooltip
+    const sampleSpan = Math.min(Math.max(1, plot.primaryValues.length - 1), Math.max(12, plot.width - 1))
+    const back = ((plot.width - 1 - plot.hoverAt) / Math.max(1, plot.width - 1)) * sampleSpan
+    const ageSec = Math.round((back * state.intervalMs) / 1000)
+    const pVal = plot.formatVal(sampleHistory(plot.primaryValues, back))
+    const sVal = plot.formatVal(sampleHistory(plot.secondaryValues, back))
+
+    const tipW = 24
+    const tipBg = frame.styles.style(palette.surfaceRaised)
+    for (let r = plot.tipY; r < plot.tipY + 3; r++) {
+      for (let c = plot.tipX; c < plot.tipX + tipW; c++) {
+        setCell(frame.cells, c, r, 0x20, tipBg)
+      }
+    }
+    text(
+      frame,
+      plot.tipX + 2,
+      plot.tipY,
+      ageSec === 0 ? "Now" : `-${ageSec}s ago`,
+      raisedStyle(palette, { fg: palette.muted }),
+    )
+    text(frame, plot.tipX + 2, plot.tipY + 1, "● ", raisedStyle(palette, { fg: plot.primaryColor }))
+    text(frame, plot.tipX + 4, plot.tipY + 1, plot.primaryLabel, raisedStyle(palette, { fg: palette.muted }))
+    drawRightText(
+      frame,
+      { x: plot.tipX, y: plot.tipY + 1, columns: tipW - 2, rows: 1 },
+      plot.tipY + 1,
+      pVal,
+      raisedStyle(palette, { fg: palette.fg, bold: true }),
+    )
+    text(frame, plot.tipX + 2, plot.tipY + 2, "● ", raisedStyle(palette, { fg: plot.secondaryColor }))
+    text(frame, plot.tipX + 4, plot.tipY + 2, plot.secondaryLabel, raisedStyle(palette, { fg: palette.muted }))
+    drawRightText(
+      frame,
+      { x: plot.tipX, y: plot.tipY + 2, columns: tipW - 2, rows: 1 },
+      plot.tipY + 2,
+      sVal,
+      raisedStyle(palette, { fg: palette.fg, bold: true }),
+    )
+  }
+
+  function drawDieCardPixels(
+    frame: Frame,
+    rect: Rect,
+    smoothedCores: readonly number[],
+    palette: Palette,
+  ): void {
+    const peak = smoothedCores.reduce((m, v) => (v > m ? v : m), 0)
+    surface.card(rect, palette, thermalCoreHex(peak, palette))
+    dieHover = surface.drawThermalDie(
+      rect,
+      smoothedCores,
+      frame.time / 1000,
+      frame.pointer.x,
+      frame.pointer.y,
+      palette,
+    )
+    // Thermal scale swatches in top-right when not hovering a core
+    if (dieHover.hoveredCore < 0 && rect.columns >= 36) {
+      const startX = rect.x + rect.columns - 16
+      for (let step = 0; step < 5; step++) {
+        surface.block(
+          startX + step * 2,
+          (rect.y + 1) * 2,
+          startX + step * 2 + 2,
+          (rect.y + 2) * 2,
+          thermalCoreHex(step / 4, palette),
+        )
+      }
+    }
+  }
+
+  function drawDieCardText(
+    frame: Frame,
+    rect: Rect,
+    state: AppState,
+    smoothedCores: readonly number[],
+    palette: Palette,
+  ): void {
+    const bold = panelStyle(palette, { fg: palette.fg, bold: true })
+    const faint = panelStyle(palette, { fg: palette.faint })
+    text(frame, rect.x + 2, rect.y + 1, "Silicon Die", bold, rect)
+
+    if (dieHover.hoveredCore >= 0) {
+      const note = `C${String(dieHover.hoveredCore).padStart(2, "0")} · ${formatPercent(dieHover.hoveredUsage, 0)}`
+      drawRightText(
+        frame,
+        { x: rect.x, y: rect.y + 1, columns: rect.columns - 2, rows: 1 },
+        rect.y + 1,
+        note,
+        panelStyle(palette, { fg: loadColor(dieHover.hoveredUsage, palette), bold: true }),
+      )
+    } else if (rect.columns >= 36) {
+      text(frame, rect.x + rect.columns - 21, rect.y + 1, "cool", faint)
+      text(frame, rect.x + rect.columns - 5, rect.y + 1, "hot", faint)
+    }
+
+    let hottestIdx = 0
+    let hottestVal = 0
+    for (let i = 0; i < smoothedCores.length; i++) {
+      const v = smoothedCores[i] ?? 0
+      if (v > hottestVal) {
+        hottestVal = v
+        hottestIdx = i
+      }
+    }
+    const footerY = rect.y + rect.rows - 2
+    if (footerY > rect.y + 2) {
+      text(
+        frame,
+        rect.x + 2,
+        footerY,
+        `${state.snapshot.cpu.coreCount} cores`,
+        faint,
+        rect,
+      )
+      drawRightText(
+        frame,
+        { x: rect.x, y: footerY, columns: rect.columns - 2, rows: 1 },
+        footerY,
+        `peak C${String(hottestIdx).padStart(2, "0")} ${Math.round(hottestVal * 100)}%`,
+        panelStyle(palette, { fg: loadColor(hottestVal, palette) }),
+      )
+    }
+  }
+
+  function drawProcessesCard(
+    frame: Frame,
+    rect: Rect,
+    state: AppState,
+    palette: Palette,
+    visible: readonly ProcessInfo[],
+    callbacks: ViewCallbacks,
+  ): void {
+    const inner = inset(rect, [1, 2])
+    if (inner.columns < 24 || inner.rows < 3) {
+      return
+    }
+
+    const [titleRow, contentRect] = split2(inner, "rows", 1, -1)
+    const countLabel = processCountLabel(state, visible.length)
+    const titleStr = `Processes · ${countLabel}`
+    text(frame, titleRow.x, titleRow.y, titleStr, panelStyle(palette, { fg: palette.fg, bold: true }))
+    drawRightText(
+      frame,
+      titleRow,
+      titleRow.y,
+      sortBadge(state.sortKey, state.sortDir),
+      panelStyle(palette, { fg: palette.accent, bold: true }),
+    )
+
+    const showFilterRow = state.filterActive || state.filter.length > 0
+    const [filterRect, tableRect]: readonly [Rect, Rect] = showFilterRow
+      ? split2(contentRect, "rows", 1, -1)
+      : [EMPTY_RECT, contentRect]
+
+    const wide = tableRect.columns >= 72
+    const columns = buildProcessColumns(state, wide)
+
+    const rows: readonly TableRow[] = visible.map((proc) => {
+      const id = processRowId(proc, state.groupByApp)
+      const heat = cpuHeatBar(proc.cpu)
+      if (state.groupByApp) {
+        return {
+          value: id,
+          cells: [
+            String(proc.processCount),
+            proc.appGroup,
+            heat,
+            proc.cpu.toFixed(1),
+            proc.mem.toFixed(1),
+            formatBytesCompact(proc.rssBytes),
+          ],
+        }
+      }
+      if (wide) {
+        return {
+          value: id,
+          cells: [
+            String(proc.pid),
+            proc.name,
+            proc.user,
+            heat,
+            proc.cpu.toFixed(1),
+            proc.mem.toFixed(1),
+            formatBytesCompact(proc.rssBytes),
+            proc.elapsed,
+          ],
+        }
+      }
       return {
         value: id,
         cells: [
           String(proc.pid),
           proc.name,
-          proc.user,
+          heat,
           proc.cpu.toFixed(1),
-          proc.mem.toFixed(1),
           formatBytesCompact(proc.rssBytes),
-          proc.elapsed,
         ],
       }
-    }
-    return {
-      value: id,
-      cells: [
-        String(proc.pid),
-        proc.name,
-        proc.cpu.toFixed(1),
-        formatBytesCompact(proc.rssBytes),
-      ],
-    }
-  })
+    })
 
-  const drawFilter = () => {
-    if (!showFilterRow || filterRect.rows <= 0) {
-      return
+    const drawFilter = () => {
+      if (!showFilterRow || filterRect.rows <= 0) {
+        return
+      }
+      const labelW = 8
+      text(
+        frame,
+        filterRect.x,
+        filterRect.y,
+        "Filter: ",
+        panelStyle(palette, {
+          fg: state.filterActive ? palette.accent : palette.muted,
+          bold: state.filterActive,
+        }),
+      )
+      const fieldRect: Rect = {
+        x: filterRect.x + labelW,
+        y: filterRect.y,
+        columns: Math.max(4, filterRect.columns - labelW),
+        rows: 1,
+      }
+      if (state.filterActive) {
+        Input.Root(
+          frame,
+          {
+            id: "proc-filter",
+            label: "Process filter",
+            style: palette.surfacePanel,
+            value: state.filter,
+            placeholder: "name, user, pid...",
+            onValueChange: (val) => callbacks.onFilterChange(val),
+            onSubmit: () => callbacks.onFilterSubmit(),
+          },
+          (root) => Input.Field(root, fieldRect),
+        )
+        if (state.modal === "none") {
+          frame.focus("proc-filter")
+        }
+      } else {
+        text(
+          frame,
+          fieldRect.x,
+          fieldRect.y,
+          truncate(`${state.filter}  (press / to edit, Esc to clear)`, fieldRect.columns),
+          panelStyle(palette, { fg: palette.accent }),
+        )
+      }
     }
-    const labelW = 8
-    text(
-      frame,
-      filterRect.x,
-      filterRect.y,
-      "Filter: ",
-      panelStyle(palette, { fg: state.filterActive ? palette.accent : palette.muted, bold: state.filterActive }),
-    )
-    const fieldRect: Rect = {
-      x: filterRect.x + labelW,
-      y: filterRect.y,
-      columns: Math.max(4, filterRect.columns - labelW),
-      rows: 1,
-    }
-    if (state.filterActive) {
-      Input.Root(
+
+    const drawTable = () => {
+      if (rows.length === 0) {
+        text(
+          frame,
+          tableRect.x,
+          tableRect.y + 1,
+          state.filter.length > 0 ? `No processes match "${state.filter}"` : "No processes sampled yet",
+          panelStyle(palette, { fg: palette.muted }),
+        )
+        return
+      }
+      Table.Root(
         frame,
         {
-          id: "proc-filter",
-          label: "Process filter",
-          value: state.filter,
-          placeholder: "name, user, pid...",
-          onValueChange: (val) => callbacks.onFilterChange(val),
-          onSubmit: () => callbacks.onFilterSubmit(),
+          id: "process-table",
+          label: "Processes",
+          style: palette.surfacePanel,
+          columns,
+          rows,
+          highlighted: state.selectedId,
+          wheelAsArrows: true,
+          typeahead: false,
+          spaceSelects: false,
+          onHighlight: (val) => callbacks.onHighlightProcess(val),
+          onValueChange: (val) => callbacks.onOpenDetail(val),
         },
-        (root) => Input.Field(root, fieldRect),
+        (root) => {
+          Table.Content(root, tableRect)
+          // Overlay color-coded HEAT bar cells onto each visible row while preserving row bg.
+          const gap = frame.spacing.columnGap
+          const trailingCols = trailingProcessWidth(state.groupByApp, wide, gap)
+          const heatX = tableRect.x + tableRect.columns - trailingCols - gap - 5
+          const offset = root.state.offset
+          const visibleRows = Math.max(0, tableRect.rows - 1)
+          const currentId = root.api.current()
+          if (heatX > tableRect.x + 8) {
+            for (let r = 0; r < visibleRows && offset + r < visible.length; r++) {
+              const proc = visible[offset + r]
+              if (!proc) {
+                continue
+              }
+              const rowId = processRowId(proc, state.groupByApp)
+              const rowBg = rowId === currentId ? palette.rowSelectedBg : palette.panel
+              const heatFg = loadColor(proc.cpu / 100, palette)
+              text(
+                frame,
+                heatX,
+                tableRect.y + 1 + r,
+                cpuHeatBar(proc.cpu),
+                { fg: heatFg, bg: rowBg },
+                tableRect,
+              )
+            }
+          }
+        },
       )
-      if (state.modal === "none") {
-        frame.focus("proc-filter")
+      if (!state.filterActive && state.modal === "none") {
+        frame.focus("process-table")
       }
+    }
+
+    if (state.filterActive) {
+      drawFilter()
+      drawTable()
     } else {
-      text(
-        frame,
-        fieldRect.x,
-        fieldRect.y,
-        truncate(`${state.filter}  (press / to edit, Esc to clear)`, fieldRect.columns),
-        panelStyle(palette, { fg: palette.accent }),
-      )
+      drawTable()
+      drawFilter()
     }
   }
 
-  const drawTable = () => {
-    if (rows.length === 0) {
+  function drawDialogs(
+    frame: Frame,
+    state: AppState,
+    palette: Palette,
+    selected: ProcessInfo | null,
+    callbacks: ViewCallbacks,
+  ): void {
+    const modalW = clamp(frame.rect.columns - 8, 36, 68)
+    const detailRect = center(frame.rect, modalW, clamp(frame.rect.rows - 6, 12, 16))
+    const killRect = center(frame.rect, clamp(frame.rect.columns - 10, 38, 56), 11)
+    const helpRect = center(frame.rect, clamp(frame.rect.columns - 8, 44, 66), 19)
+
+    Dialog.Root(
+      frame,
+      {
+        id: "detail-dialog",
+        label: "Process details",
+        title: selected ? `Process · ${selected.name} (${selected.pid})` : "Process details",
+        open: state.modal === "detail",
+        onOpenChange: (open) => {
+          if (!open) {
+            callbacks.onCloseModal()
+          }
+        },
+        keys: (key) => callbacks.onModalKey(key, frame),
+      },
+      (root) =>
+        Dialog.Content(root, detailRect, () => {
+          paint(frame, detailRect, palette.surfaceOverlay)
+          const box = drawBox(frame.cells, detailRect, {
+            border: "rounded",
+            style: frame.styles.style({ fg: palette.focusBorder, bg: palette.surfaceOverlay.bg }),
+            title: selected
+              ? `${truncate(selected.name, detailRect.columns - 14)} · PID ${selected.pid}`
+              : "Process",
+            titleStyle: frame.styles.style({
+              fg: palette.accent,
+              bg: palette.surfaceOverlay.bg,
+              bold: true,
+            }),
+          })
+          const inner = inset(box, [0, 1])
+          if (!selected) {
+            text(frame, inner.x, inner.y + 1, "No process selected.", overlayStyle(palette, { fg: palette.muted }))
+            return
+          }
+          const pairs: readonly (readonly [string, string])[] = [
+            ["PID / PPID", `${selected.pid} / ${selected.ppid}   State: ${selected.state}`],
+            ["User", selected.user || "unknown"],
+            [
+              "App Group",
+              selected.processCount > 1
+                ? `${selected.appGroup} (${selected.processCount} procs)`
+                : selected.appGroup,
+            ],
+            [
+              "CPU / MEM",
+              `${selected.cpu.toFixed(1)}% CPU   ·   ${selected.mem.toFixed(1)}% MEM   ·   ${formatBytes(selected.rssBytes)} RSS`,
+            ],
+            ["Elapsed", selected.elapsed],
+          ]
+          let y = inner.y + 1
+          for (let i = 0; i < pairs.length && y < inner.y + inner.rows - 3; i++) {
+            const item = pairs[i]
+            if (!item) {
+              continue
+            }
+            text(frame, inner.x, y, item[0], overlayStyle(palette, { fg: palette.muted }))
+            text(
+              frame,
+              inner.x + 12,
+              y,
+              truncate(item[1], inner.columns - 12),
+              overlayStyle(palette, { fg: palette.fg, bold: i === 3 }),
+            )
+            y += 1
+          }
+          if (y < inner.y + inner.rows - 2) {
+            y += 1
+            text(frame, inner.x, y, "Command", overlayStyle(palette, { fg: palette.muted }))
+            y += 1
+            const wrapped = wrap(selected.command, inner.columns)
+            for (let i = 0; i < wrapped.length && y < inner.y + inner.rows - 1; i++) {
+              text(frame, inner.x, y, wrapped[i] ?? "", overlayStyle(palette, { fg: palette.fg }))
+              y += 1
+            }
+          }
+          text(
+            frame,
+            inner.x,
+            inner.y + inner.rows - 1,
+            "k: signal   c: copy command   Esc: close",
+            overlayStyle(palette, { fg: palette.accent }),
+          )
+        }),
+    )
+
+    Dialog.Root(
+      frame,
+      {
+        id: "kill-dialog",
+        label: "Send signal",
+        title: "Send signal",
+        open: state.modal === "kill",
+        onOpenChange: (open) => {
+          if (!open) {
+            callbacks.onCloseModal()
+          }
+        },
+        keys: (key) => callbacks.onModalKey(key, frame),
+      },
+      (root) =>
+        Dialog.Content(root, killRect, () => {
+          paint(frame, killRect, palette.surfaceOverlay)
+          const box = drawBox(frame.cells, killRect, {
+            border: "rounded",
+            style: frame.styles.style({ fg: palette.high, bg: palette.surfaceOverlay.bg }),
+            title: "Confirm Signal",
+            titleStyle: frame.styles.style({
+              fg: palette.high,
+              bg: palette.surfaceOverlay.bg,
+              bold: true,
+            }),
+          })
+          const inner = inset(box, [0, 1])
+          if (!selected) {
+            return
+          }
+          text(
+            frame,
+            inner.x,
+            inner.y + 1,
+            truncate(`Target: ${selected.name} (PID ${selected.pid}, user ${selected.user})`, inner.columns),
+            overlayStyle(palette, { fg: palette.fg, bold: true }),
+          )
+          const signals: readonly SignalChoice[] = ["SIGTERM", "SIGKILL", "SIGINT"]
+          let sx = inner.x
+          sx = text(frame, sx, inner.y + 3, "Signal: ", overlayStyle(palette, { fg: palette.muted }))
+          for (let i = 0; i < signals.length; i++) {
+            const sig = signals[i]
+            if (!sig) {
+              continue
+            }
+            const active = sig === state.pendingSignal
+            const style: StyleInput = active
+              ? { bg: palette.high, fg: palette.bg, bold: true }
+              : overlayStyle(palette, { fg: palette.muted })
+            sx = text(frame, sx, inner.y + 3, ` ${i + 1}:${sig} `, style) + 1
+          }
+          const warning = state.demoMode
+            ? "Demo mode: signal will be simulated without stopping any OS process."
+            : "This sends a real OS signal to the selected PID."
+          text(frame, inner.x, inner.y + 5, truncate(warning, inner.columns), overlayStyle(palette, { fg: palette.mid }))
+          text(
+            frame,
+            inner.x,
+            inner.y + inner.rows - 1,
+            "y / Enter: send signal   1/2/3: choose   n / Esc: cancel",
+            overlayStyle(palette, { fg: palette.accent }),
+          )
+        }),
+    )
+
+    Dialog.Root(
+      frame,
+      {
+        id: "help-dialog",
+        label: "Keybindings",
+        title: "Keybindings",
+        open: state.modal === "help",
+        onOpenChange: (open) => {
+          if (!open) {
+            callbacks.onCloseModal()
+          }
+        },
+        keys: (key) => callbacks.onModalKey(key, frame),
+      },
+      (root) =>
+        Dialog.Content(root, helpRect, () => {
+          paint(frame, helpRect, palette.surfaceOverlay)
+          const box = drawBox(frame.cells, helpRect, {
+            border: "rounded",
+            style: frame.styles.style({ fg: palette.focusBorder, bg: palette.surfaceOverlay.bg }),
+            title: "tuitop · Keybindings",
+            titleStyle: frame.styles.style({
+              fg: palette.accent,
+              bg: palette.surfaceOverlay.bg,
+              bold: true,
+            }),
+          })
+          const inner = inset(box, [0, 1])
+          const entries: readonly (readonly [string, string])[] = [
+            ["1 / 2 / 3", "Switch main chart (CPU / Network / Memory)"],
+            ["w", "Toggle ambient live telemetry shader wall"],
+            ["Mouse hover", "Scrub main chart history & inspect Silicon Die cores"],
+            ["↑ / ↓ / wheel", "Move selection in process list"],
+            ["/", "Filter processes by name, app, user, or PID"],
+            ["s / c / m / p / n", "Cycle or pick sort column (CPU, MEM, PID, NAME)"],
+            ["r", "Reverse sort order"],
+            ["g", "Toggle grouping processes by application"],
+            ["Enter", "Inspect selected process details (c copies command)"],
+            ["k", "Send signal (SIGTERM / SIGKILL / SIGINT) with confirm"],
+            ["Space", "Pause or resume live sampling"],
+            ["+ / -", "Adjust sampling interval (0.5s to 5.0s)"],
+            ["t", "Cycle theme (Obsidian, Tokyo Night, Nord, Daylight)"],
+            ["? / Esc / q", "Toggle help, close dialog, or quit"],
+          ]
+          for (let i = 0; i < entries.length && inner.y + 1 + i < inner.y + inner.rows - 1; i++) {
+            const pair = entries[i]
+            if (!pair) {
+              continue
+            }
+            const rowY = inner.y + 1 + i
+            text(frame, inner.x, rowY, pair[0], overlayStyle(palette, { fg: palette.accent, bold: true }))
+            text(frame, inner.x + 19, rowY, truncate(pair[1], inner.columns - 19), overlayStyle(palette, { fg: palette.fg }))
+          }
+          text(frame, inner.x, inner.y + inner.rows - 1, "Press ? or Esc to close", overlayStyle(palette, { fg: palette.muted }))
+        }),
+    )
+  }
+
+  function renderWallMode(frame: Frame, state: AppState, palette: Palette): void {
+    const snap = state.snapshot
+    const memRatio = snap.memory.totalBytes > 0 ? clamp(snap.memory.usedBytes / snap.memory.totalBytes, 0, 1) : 0
+    const netNorm = clamp(Math.log10(1 + (snap.network.rxBytesPerSec + snap.network.txBytesPerSec) / 4096) / 5, 0, 1)
+
+    const [headerRect, stageRect, footerRect] = split3(frame.rect, "rows", 1, -1, 1)
+    surface.resize(frame.rect.columns, frame.rect.rows, palette.bgHex)
+    surface.drawTelemetryWall(stageRect, snap.cpu.total, memRatio, netNorm, frame.time / 1000, palette)
+
+    // Floating center HUD card over the reactive shader wall.
+    const hudRect = center(stageRect, clamp(stageRect.columns - 12, 38, 56), 10)
+    surface.card(hudRect, palette, thermalCoreHex(snap.cpu.total, palette), false)
+    const cpuLabel = `${(snap.cpu.total * 100).toFixed(1)}%`
+    surface.digits(hudRect.x + 3, (hudRect.y + 2) * 2 + 1, cpuLabel, palette.whiteHex)
+    const memLabel = `${(snap.memory.usedBytes / (1024 * 1024 * 1024)).toFixed(1)}G`
+    surface.digits(hudRect.x + Math.max(25, hudRect.columns - 23), (hudRect.y + 2) * 2 + 1, memLabel, palette.accentHex)
+
+    surface.flush(frame, frame.rect)
+    drawHeader(frame, headerRect, state, palette)
+    drawFooter(frame, footerRect, state, palette)
+
+    text(frame, hudRect.x + 3, hudRect.y + 1, "CPU LOAD", panelStyle(palette, { fg: palette.muted }))
+    text(
+      frame,
+      hudRect.x + Math.max(25, hudRect.columns - 23),
+      hudRect.y + 1,
+      `MEMORY (${Math.round(memRatio * 100)}%)`,
+      panelStyle(palette, { fg: palette.muted }),
+    )
+    text(
+      frame,
+      hudRect.x + 3,
+      hudRect.y + 6,
+      truncate(
+        `NET ${snap.network.interfaceName}  ▼ ${formatRate(snap.network.rxBytesPerSec)}   ▲ ${formatRate(snap.network.txBytesPerSec)}`,
+        hudRect.columns - 6,
+      ),
+      panelStyle(palette, { fg: palette.netRx }),
+    )
+    text(
+      frame,
+      hudRect.x + 3,
+      hudRect.y + 8,
+      truncate(`Ambient Telemetry Shader · ${snap.cpu.coreCount} cores · w / Esc`, hudRect.columns - 6),
+      panelStyle(palette, { fg: palette.faint }),
+    )
+  }
+
+  function render(frame: Frame, state: AppState, callbacks: ViewCallbacks): void {
+    const palette = getPalette(state.themeIndex)
+    frame.theme = palette.theme
+
+    if (frame.rect.columns < 40 || frame.rect.rows < 12) {
+      paint(frame, frame.rect, palette.surfaceBg)
       text(
         frame,
-        tableRect.x,
-        tableRect.y + 1,
-        state.filter.length > 0 ? `No processes match "${state.filter}"` : "No processes sampled yet",
-        panelStyle(palette, { fg: palette.muted }),
+        1,
+        1,
+        "tuitop needs at least 40x12 cells. Resize terminal or press q to quit.",
+        bgStyle(palette, { fg: palette.mid, bold: true }),
       )
       return
     }
-    Table.Root(
-      frame,
-      {
-        id: "process-table",
-        label: "Processes",
-        columns,
-        rows,
-        highlighted: state.selectedId,
-        wheelAsArrows: true,
-        typeahead: false,
-        spaceSelects: false,
-        onHighlight: (val) => callbacks.onHighlightProcess(val),
-        onValueChange: (val) => callbacks.onOpenDetail(val),
-      },
-      (root) => Table.Content(root, tableRect),
-    )
-    if (!state.filterActive && state.modal === "none") {
-      frame.focus("process-table")
+
+    if (state.wallMode) {
+      renderWallMode(frame, state, palette)
+      return
     }
-  }
 
-  // Draw the active focus owner first so tui gives keyboard focus to it immediately.
-  if (state.filterActive) {
-    drawFilter()
-    drawTable()
-  } else {
-    drawTable()
-    drawFilter()
-  }
-}
+    surface.resize(frame.rect.columns, frame.rect.rows, palette.bgHex)
 
-function drawDialogs(
-  frame: Frame,
-  state: AppState,
-  palette: Palette,
-  selected: ProcessInfo | null,
-  callbacks: ViewCallbacks,
-): void {
-  const modalW = clamp(frame.rect.columns - 8, 36, 68)
-  const detailRect = center(frame.rect, modalW, clamp(frame.rect.rows - 6, 12, 16))
-  const killRect = center(frame.rect, clamp(frame.rect.columns - 10, 38, 56), 11)
-  const helpRect = center(frame.rect, clamp(frame.rect.columns - 8, 42, 64), 17)
+    const [headerRect, bodyOuter, footerRect] = split3(frame.rect, "rows", 1, -1, 1)
+    const compact = frame.rect.columns < 96 || frame.rect.rows < 24
+    const workspace = inset(bodyOuter, compact ? [0, 1] : [1, 2])
+    const visible = selectVisibleProcesses(state)
+    const selected = findSelectedProcess(state, visible)
+    const smoothedCores = syncCoreTransitions(frame, state.snapshot.cpu.cores)
 
-  Dialog.Root(
-    frame,
-    {
-      id: "detail-dialog",
-      label: "Process details",
-      title: selected ? `Process · ${selected.name} (${selected.pid})` : "Process details",
-      open: state.modal === "detail",
-      onOpenChange: (open) => {
-        if (!open) {
-          callbacks.onCloseModal()
-        }
-      },
-      keys: (key) => callbacks.onModalKey(key, frame),
-    },
-    (root) =>
-      Dialog.Content(root, detailRect, () => {
-        paint(frame, detailRect, palette.surfaceOverlay)
-        const box = drawBox(frame.cells, detailRect, {
-          border: "rounded",
-          style: frame.styles.style({ fg: palette.focusBorder, bg: palette.surfaceOverlay.bg }),
-          title: selected ? `${truncate(selected.name, detailRect.columns - 14)} · PID ${selected.pid}` : "Process",
-          titleStyle: frame.styles.style({ fg: palette.accent, bg: palette.surfaceOverlay.bg, bold: true }),
-        })
-        const inner = inset(box, [0, 1])
-        if (!selected) {
-          text(frame, inner.x, inner.y + 1, "No process selected.", overlayStyle(palette, { fg: palette.muted }))
-          return
-        }
-        const pairs: readonly (readonly [string, string])[] = [
-          ["PID / PPID", `${selected.pid} / ${selected.ppid}   State: ${selected.state}`],
-          ["User", selected.user || "unknown"],
-          ["App Group", selected.processCount > 1 ? `${selected.appGroup} (${selected.processCount} procs)` : selected.appGroup],
-          ["CPU / MEM", `${selected.cpu.toFixed(1)}% CPU   ·   ${selected.mem.toFixed(1)}% MEM   ·   ${formatBytes(selected.rssBytes)} RSS`],
-          ["Elapsed", selected.elapsed],
-        ]
-        let y = inner.y + 1
-        for (let i = 0; i < pairs.length && y < inner.y + inner.rows - 3; i++) {
-          const item = pairs[i]
-          if (!item) {
-            continue
-          }
-          text(frame, inner.x, y, item[0], overlayStyle(palette, { fg: palette.muted }))
-          text(frame, inner.x + 12, y, truncate(item[1], inner.columns - 12), overlayStyle(palette, { fg: palette.fg, bold: i === 3 }))
-          y += 1
-        }
-        if (y < inner.y + inner.rows - 2) {
-          y += 1
-          text(frame, inner.x, y, "Command", overlayStyle(palette, { fg: palette.muted }))
-          y += 1
-          const wrapped = wrap(selected.command, inner.columns)
-          for (let i = 0; i < wrapped.length && y < inner.y + inner.rows - 1; i++) {
-            text(frame, inner.x, y, wrapped[i] ?? "", overlayStyle(palette, { fg: palette.fg }))
-            y += 1
-          }
-        }
-        text(
-          frame,
-          inner.x,
-          inner.y + inner.rows - 1,
-          "k: signal   c: copy command   Esc: close",
-          overlayStyle(palette, { fg: palette.accent }),
+    if (compact) {
+      const topH = clamp(Math.floor(workspace.rows * 0.36), 6, 8)
+      const [topBand, procCard] = split2(workspace, "rows", topH, -1, 1)
+      const [cpuCard, vitalsCard] = split2(topBand, "columns", -3, -2, 1)
+
+      // Pixel pass
+      const cpuHex = loadHex(state.snapshot.cpu.total, palette)
+      surface.card(cpuCard, palette, cpuHex)
+      drawMiniSparkCurve(cpuCard, cpuCard.x + 2, state.history.cpu, 0, 1, cpuHex, palette)
+
+      const mem = state.snapshot.memory
+      const memRatio = mem.totalBytes > 0 ? clamp(mem.usedBytes / mem.totalBytes, 0, 1) : 0
+      surface.card(vitalsCard, palette, loadHex(memRatio, palette))
+      const denom = Math.max(1, mem.totalBytes)
+      surface.segmentedBar(
+        vitalsCard.x + 2,
+        (vitalsCard.y + 2) * 2,
+        vitalsCard.columns - 4,
+        [
+          { share: mem.appBytes / denom, color: palette.memAppHex },
+          { share: mem.wiredBytes / denom, color: palette.memWiredHex },
+          { share: mem.compressedBytes / denom, color: palette.memCompressedHex },
+        ],
+        palette.raisedHex,
+      )
+      const firstDisk = state.snapshot.disks[0]
+      if (firstDisk && vitalsCard.rows >= 5) {
+        surface.hBar(
+          vitalsCard.x + 2,
+          (vitalsCard.y + 4) * 2,
+          vitalsCard.columns - 4,
+          firstDisk.ratio,
+          palette.diskHex,
+          palette.raisedHex,
+          palette.panelHex,
         )
-      }),
-  )
+      }
+      surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
 
-  Dialog.Root(
-    frame,
-    {
-      id: "kill-dialog",
-      label: "Send signal",
-      title: "Send signal",
-      open: state.modal === "kill",
-      onOpenChange: (open) => {
-        if (!open) {
-          callbacks.onCloseModal()
-        }
-      },
-      keys: (key) => callbacks.onModalKey(key, frame),
-    },
-    (root) =>
-      Dialog.Content(root, killRect, () => {
-        paint(frame, killRect, palette.surfaceOverlay)
-        const box = drawBox(frame.cells, killRect, {
-          border: "rounded",
-          style: frame.styles.style({ fg: palette.high, bg: palette.surfaceOverlay.bg }),
-          title: "Confirm Signal",
-          titleStyle: frame.styles.style({ fg: palette.high, bg: palette.surfaceOverlay.bg, bold: true }),
-        })
-        const inner = inset(box, [0, 1])
-        if (!selected) {
-          return
-        }
-        text(
+      surface.flush(frame, frame.rect)
+      surface.flushEdges(frame)
+
+      // Text & component pass
+      drawHeader(frame, headerRect, state, palette)
+      text(frame, cpuCard.x + 2, cpuCard.y + 1, `CPU · ${formatPercent(state.snapshot.cpu.total)}`, panelStyle(palette, { fg: palette.fg, bold: true }))
+      drawRightText(
+        frame,
+        { x: cpuCard.x, y: cpuCard.y + 1, columns: cpuCard.columns - 2, rows: 1 },
+        cpuCard.y + 1,
+        `usr ${Math.round(state.snapshot.cpu.user * 100)}% sys ${Math.round(state.snapshot.cpu.sys * 100)}%`,
+        panelStyle(palette, { fg: palette.faint }),
+      )
+
+      text(
+        frame,
+        vitalsCard.x + 2,
+        vitalsCard.y + 1,
+        `MEM ${formatBytesCompact(mem.usedBytes)}/${formatBytesCompact(mem.totalBytes)}`,
+        panelStyle(palette, { fg: palette.fg, bold: true }),
+      )
+      drawRightText(
+        frame,
+        { x: vitalsCard.x, y: vitalsCard.y + 1, columns: vitalsCard.columns - 2, rows: 1 },
+        vitalsCard.y + 1,
+        formatPercent(memRatio, 0),
+        panelStyle(palette, { fg: loadColor(memRatio, palette), bold: true }),
+      )
+      if (firstDisk && vitalsCard.rows >= 5) {
+        text(frame, vitalsCard.x + 2, vitalsCard.y + 3, truncate(`DSK ${firstDisk.label}`, vitalsCard.columns - 8), panelStyle(palette, { fg: palette.muted }))
+        drawRightText(
           frame,
-          inner.x,
-          inner.y + 1,
-          truncate(`Target: ${selected.name} (PID ${selected.pid}, user ${selected.user})`, inner.columns),
-          overlayStyle(palette, { fg: palette.fg, bold: true }),
+          { x: vitalsCard.x, y: vitalsCard.y + 3, columns: vitalsCard.columns - 2, rows: 1 },
+          vitalsCard.y + 3,
+          `${Math.round(firstDisk.ratio * 100)}%`,
+          panelStyle(palette, { fg: palette.disk }),
         )
-        const signals: readonly SignalChoice[] = ["SIGTERM", "SIGKILL", "SIGINT"]
-        let sx = inner.x
-        sx = text(frame, sx, inner.y + 3, "Signal: ", overlayStyle(palette, { fg: palette.muted }))
-        for (let i = 0; i < signals.length; i++) {
-          const sig = signals[i]
-          if (!sig) {
-            continue
-          }
-          const active = sig === state.pendingSignal
-          const style: StyleInput = active
-            ? { bg: palette.high, fg: palette.surfaceBg.bg, bold: true }
-            : overlayStyle(palette, { fg: palette.muted })
-          sx = text(frame, sx, inner.y + 3, ` ${i + 1}:${sig} `, style) + 1
-        }
-        const warning = state.demoMode
-          ? "Demo mode: signal will be simulated without stopping any OS process."
-          : "This sends a real OS signal to the selected PID."
-        text(frame, inner.x, inner.y + 5, truncate(warning, inner.columns), overlayStyle(palette, { fg: palette.mid }))
-        text(
+      }
+      if (vitalsCard.rows >= 6) {
+        text(frame, vitalsCard.x + 2, vitalsCard.y + 5, `▼${formatRate(state.snapshot.network.rxBytesPerSec)}`, panelStyle(palette, { fg: palette.netRx }))
+        drawRightText(
           frame,
-          inner.x,
-          inner.y + inner.rows - 1,
-          "y / Enter: send signal   1/2/3: choose   n / Esc: cancel",
-          overlayStyle(palette, { fg: palette.accent }),
+          { x: vitalsCard.x, y: vitalsCard.y + 5, columns: vitalsCard.columns - 2, rows: 1 },
+          vitalsCard.y + 5,
+          `▲${formatRate(state.snapshot.network.txBytesPerSec)}`,
+          panelStyle(palette, { fg: palette.netTx }),
         )
-      }),
-  )
+      }
 
-  Dialog.Root(
-    frame,
-    {
-      id: "help-dialog",
-      label: "Keybindings",
-      title: "Keybindings",
-      open: state.modal === "help",
-      onOpenChange: (open) => {
-        if (!open) {
-          callbacks.onCloseModal()
-        }
-      },
-      keys: (key) => callbacks.onModalKey(key, frame),
-    },
-    (root) =>
-      Dialog.Content(root, helpRect, () => {
-        paint(frame, helpRect, palette.surfaceOverlay)
-        const box = drawBox(frame.cells, helpRect, {
-          border: "rounded",
-          style: frame.styles.style({ fg: palette.focusBorder, bg: palette.surfaceOverlay.bg }),
-          title: "tuitop · Keybindings",
-          titleStyle: frame.styles.style({ fg: palette.accent, bg: palette.surfaceOverlay.bg, bold: true }),
-        })
-        const inner = inset(box, [0, 1])
-        const entries: readonly (readonly [string, string])[] = [
-          ["↑ / ↓ / PgUp/Dn", "Move selection in process list (mouse wheel works too)"],
-          ["/", "Filter processes by name, app, user, or PID"],
-          ["s", "Cycle sort column (CPU, MEM, PID, NAME, TIME)"],
-          ["c / m / p / n", "Sort directly by CPU, Memory, PID, or Name"],
-          ["r", "Reverse sort order"],
-          ["g", "Toggle grouping processes by application"],
-          ["Enter", "Inspect selected process details"],
-          ["k", "Send signal (SIGTERM / SIGKILL / SIGINT) with confirm"],
-          ["Space", "Pause or resume live sampling"],
-          ["+ / -", "Adjust sampling interval (0.5s to 5.0s)"],
-          ["t", "Cycle color theme (Obsidian, Tokyo Night, Nord, Daylight)"],
-          ["? / Esc / q", "Toggle help, close dialog, or quit"],
-        ]
-        for (let i = 0; i < entries.length && inner.y + 1 + i < inner.y + inner.rows - 1; i++) {
-          const pair = entries[i]
-          if (!pair) {
-            continue
-          }
-          const rowY = inner.y + 1 + i
-          text(frame, inner.x, rowY, pair[0], overlayStyle(palette, { fg: palette.accent, bold: true }))
-          text(frame, inner.x + 16, rowY, truncate(pair[1], inner.columns - 16), overlayStyle(palette, { fg: palette.fg }))
-        }
-        text(frame, inner.x, inner.y + inner.rows - 1, "Press ? or Esc to close", overlayStyle(palette, { fg: palette.muted }))
-      }),
-  )
-}
+      drawProcessesCard(frame, procCard, state, palette, visible, callbacks)
+      drawFooter(frame, footerRect, state, palette)
+      drawDialogs(frame, state, palette, selected, callbacks)
+      return
+    }
 
-export function renderView(frame: Frame, state: AppState, callbacks: ViewCallbacks): void {
-  const palette = getPalette(state.themeIndex)
-  frame.theme = palette.theme
-  paint(frame, frame.rect, palette.surfaceBg)
+    // Wide layout: 4 KPI pixel cards + Main Spline Chart & Silicon Die + Focal Process Card
+    const kpiH = workspace.rows >= 30 ? 7 : 6
+    const midH = clamp(Math.floor((workspace.rows - kpiH - 2) * 0.46), 9, 13)
+    const [kpiBand, midBand, procCard] = split3(workspace, "rows", kpiH, midH, -1, 1)
+    const kpiRects = split4(kpiBand, "columns", -1, -1, -1, -1, 2)
+    const [chartCard, dieCard] = split2(midBand, "columns", -5, -3, 2)
 
-  if (frame.rect.columns < 40 || frame.rect.rows < 12) {
-    text(
-      frame,
-      1,
-      1,
-      "tuitop needs at least 40x12 cells. Resize terminal or press q to quit.",
-      mergeStyles(palette.surfaceBg, { fg: palette.mid, bold: true }),
-    )
-    return
+    // Pass 1: Render entire pixel framebuffer
+    const kpiValues = drawKpiRowPixels(frame, kpiRects, state, palette)
+    drawMainChartPixels(frame, chartCard, state, palette)
+    drawDieCardPixels(frame, dieCard, smoothedCores, palette)
+    surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
+
+    // Pass 2: Flush Bayer-dithered half-blocks + 1/8th-cell anti-aliased curve ridges
+    surface.flush(frame, frame.rect)
+    surface.flushEdges(frame)
+
+    // Pass 3: Crisp typography, tooltips, interactive Table, and overlay dialogs
+    drawHeader(frame, headerRect, state, palette)
+    drawKpiRowText(frame, kpiRects, state, palette, kpiValues)
+    drawMainChartText(frame, chartCard, state, palette)
+    drawDieCardText(frame, dieCard, state, smoothedCores, palette)
+    drawProcessesCard(frame, procCard, state, palette, visible, callbacks)
+    drawFooter(frame, footerRect, state, palette)
+    drawDialogs(frame, state, palette, selected, callbacks)
   }
 
-  const [headerRect, bodyOuter, footerRect] = split3(frame.rect, "rows", 1, -1, 1)
-  drawHeader(frame, headerRect, state, palette)
-
-  const compact = frame.rect.columns < 96 || frame.rect.rows < 22
-  const workspace = inset(bodyOuter, compact ? [0, 1] : [1, 2])
-  const visible = selectVisibleProcesses(state)
-  const selected = findSelectedProcess(state, visible)
-
-  if (compact) {
-    const topHeight = clamp(Math.floor(workspace.rows * 0.34), 6, 8)
-    const [topBand, procBand] = split2(workspace, "rows", topHeight, -1, 1)
-    const [cpuRect, vitalsRect] = split2(topBand, "columns", -3, -2, 1)
-    drawCpuPanel(frame, cpuRect, state, palette, false)
-    drawCompactVitalsPanel(frame, vitalsRect, state, palette)
-    drawProcessesPanel(frame, procBand, state, palette, visible, callbacks)
-  } else {
-    const cpuHeight = clamp(Math.floor(workspace.rows * 0.33), 7, 13)
-    const [cpuRect, bottomBand] = split2(workspace, "rows", cpuHeight, -1, 1)
-    drawCpuPanel(frame, cpuRect, state, palette, true)
-
-    const [leftCol, rightCol] = split2(bottomBand, "columns", -2, -3, 2)
-    const diskCount = Math.max(1, Math.min(4, state.snapshot.disks.length))
-    const diskHeight = Math.min(diskCount + 2, Math.max(3, Math.floor(leftCol.rows * 0.25)))
-    const [memRect, diskRect, netRect] = split3(leftCol, "rows", -4, diskHeight, -3, 1)
-
-    drawMemoryPanel(frame, memRect, state, palette)
-    drawDisksPanel(frame, diskRect, state, palette)
-    drawNetworkPanel(frame, netRect, state, palette)
-    drawProcessesPanel(frame, rightCol, state, palette, visible, callbacks)
-  }
-
-  drawFooter(frame, footerRect, state, palette)
-  drawDialogs(frame, state, palette, selected, callbacks)
+  return { render }
 }

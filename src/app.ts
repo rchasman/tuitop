@@ -7,6 +7,7 @@ import {
   cycleSort,
   cycleTheme,
   findSelectedProcess,
+  setChartMode,
   setFilter,
   setModal,
   setPendingSignal,
@@ -14,10 +15,11 @@ import {
   setStatus,
   toggleGroupByApp,
   toggleSortDir,
+  toggleWallMode,
 } from "./state.ts"
 import { findPaletteIndex, getPalette } from "./themes.ts"
 import type { AppState, SignalChoice, SystemSnapshot } from "./types.ts"
-import { renderView, type ViewCallbacks } from "./view.ts"
+import { createViewRenderer, type ViewCallbacks } from "./view.ts"
 
 export interface CliConfig {
   readonly demo: boolean
@@ -87,6 +89,7 @@ export function createController(
   onIntervalChanged?: (intervalMs: number) => void,
 ): Controller {
   let state = initial
+  const renderer = createViewRenderer()
 
   const update = (next: AppState) => {
     const prevInterval = state.intervalMs
@@ -114,7 +117,10 @@ export function createController(
     },
     onModalKey: (key: Key, frame: Frame): boolean => {
       if (state.modal === "help") {
-        if (matchesShortcut(key, "escape") || (key.name === "char" && (key.text === "?" || key.text === "q"))) {
+        if (
+          matchesShortcut(key, "escape") ||
+          (key.name === "char" && (key.text === "?" || key.text === "q"))
+        ) {
           update(setModal(state, "none"))
           return true
         }
@@ -180,6 +186,27 @@ export function createController(
       return true
     }
 
+    if (state.wallMode) {
+      if (matchesShortcut(key, "escape") || (key.name === "char" && key.text === "w")) {
+        update(toggleWallMode(state))
+        return true
+      }
+      if (key.name === "char" && (key.text === "q" || key.text === "Q")) {
+        onQuit()
+        return true
+      }
+      if (key.name === "char" && key.text === "t") {
+        update(cycleTheme(state))
+        return true
+      }
+      if (key.name === "char" && key.text === " ") {
+        const nextPaused = !state.paused
+        update(setStatus({ ...state, paused: nextPaused }, nextPaused ? "Paused" : "Resumed", "info"))
+        return true
+      }
+      return false
+    }
+
     if (state.filterActive) {
       if (matchesShortcut(key, "escape")) {
         update(setFilter({ ...state, filterActive: false }, ""))
@@ -203,6 +230,22 @@ export function createController(
     const ch = key.text
     if (ch === "q" || ch === "Q") {
       onQuit()
+      return true
+    }
+    if (ch === "1") {
+      update(setChartMode(state, "cpu"))
+      return true
+    }
+    if (ch === "2") {
+      update(setChartMode(state, "net"))
+      return true
+    }
+    if (ch === "3") {
+      update(setChartMode(state, "mem"))
+      return true
+    }
+    if (ch === "w") {
+      update(toggleWallMode(state))
       return true
     }
     if (ch === "/") {
@@ -287,7 +330,7 @@ export function createController(
     appOptions: () => ({
       mouse: true,
       theme: getPalette(state.themeIndex).theme,
-      view: (frame: Frame) => renderView(frame, state, callbacks),
+      view: (frame: Frame) => renderer.render(frame, state, callbacks),
       keys: handleKeys,
     }),
   }
@@ -295,7 +338,7 @@ export function createController(
 
 function printHelp(): void {
   const lines = [
-    "tuitop - native btop-style system monitor built with Vercel Labs tui and scriptc",
+    "tuitop - native pixel-rendered system monitor built with Vercel Labs tui and scriptc",
     "",
     "Usage:",
     "  tuitop [options]",
@@ -319,8 +362,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   const source: SystemSource = config.demo ? createDemoSource() : createLiveSource()
   let firstSnapshot = await source.sample()
-  if (!config.demo && config.json) {
-    await new Promise((resolve) => setTimeout(resolve, 180))
+  if (!config.demo) {
+    await new Promise((resolve) => setTimeout(resolve, 160))
     firstSnapshot = await source.sample()
   }
 
@@ -390,8 +433,8 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
 
   const opts = controller.appOptions()
   const runOpts: AppOptions = process.env["NO_COLOR"]
-    ? { ...opts, output: process.stderr, colors: "none" }
-    : { ...opts, output: process.stderr }
+    ? { ...opts, output: process.stderr, fps: 30, colors: "none" }
+    : { ...opts, output: process.stderr, fps: 30 }
   appHandle = runApp(runOpts)
 
   startTimer(initialState.intervalMs)

@@ -1,5 +1,6 @@
 export type SortKey = "cpu" | "mem" | "pid" | "name" | "time"
 export type SortDir = "desc" | "asc"
+export type ChartMode = "cpu" | "net" | "mem"
 
 export interface CpuCoreSample {
   readonly id: number
@@ -88,9 +89,13 @@ export interface SystemSnapshot {
 
 export interface HistoryBuffers {
   readonly cpu: readonly number[]
+  readonly cpuUser: readonly number[]
+  readonly cpuSys: readonly number[]
   readonly mem: readonly number[]
+  readonly memApp: readonly number[]
   readonly netRx: readonly number[]
   readonly netTx: readonly number[]
+  readonly timestamps: readonly number[]
 }
 
 export type ActiveModal = "none" | "detail" | "kill" | "help"
@@ -102,6 +107,8 @@ export interface AppState {
   readonly history: HistoryBuffers
   readonly sortKey: SortKey
   readonly sortDir: SortDir
+  readonly chartMode: ChartMode
+  readonly wallMode: boolean
   readonly filter: string
   readonly filterActive: boolean
   readonly groupByApp: boolean
