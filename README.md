@@ -1,16 +1,16 @@
 # tuitop
 
-A native `btop`-style terminal system monitor built in TypeScript with [Vercel Labs `tui`](https://github.com/vercel-labs/tui) and compiled to a standalone ~2.3 MB executable with [`scriptc`](https://github.com/vercel-labs/scriptc).
+A native pixel-rendered, shader-lit terminal system monitor built in TypeScript with [Vercel Labs `tui`](https://github.com/vercel-labs/tui) and compiled to a standalone ~2.4 MB executable with [`scriptc`](https://github.com/vercel-labs/scriptc).
 
 ## Features
 
-- **CPU**: Sub-cell braille gradient area graph (2x4 dots per cell), user/sys/idle breakdown, load averages, and balanced per-core utilization meters.
-- **Memory**: Segmented breakdown bar (App, Wired, Compressed, Cached), swap usage, and scrolling memory history sparkline (`vm_stat` + `sysctl` on macOS, `/proc/meminfo` on Linux).
-- **Disks**: Local mounted volumes with aligned usage meters and APFS `/System/Volumes/Data` deduplication on macOS (`df -kP`).
-- **Network**: Active interface detection (`netstat -ibn` on macOS, `/proc/net/dev` on Linux), live RX/TX throughput, totals, and mirrored dual RX/TX braille graph.
-- **Processes**: Sortable, filterable process table with stable PID tracking across refreshes, optional per-application grouping (`g`), process inspector dialog (`Enter`), clipboard copy (`c`), and confirmed signal delivery (`SIGTERM`, `SIGKILL`, `SIGINT`).
-- **Responsive layout**: Full four-panel dashboard on wide terminals (`>= 96x22`), compact two-band view down to `80x24`, and safe resize handling below `40x12`.
-- **Themes & accessibility**: Four built-in palettes (`Obsidian`, `Tokyo Night`, `Nord`, `Daylight`) cycled with `t`, plus automatic `NO_COLOR` support and `--json` stdout output.
+- **Pixel framebuffer UI**: Full-screen half-block pixel composition with 4x4 Bayer-dithered truecolor gradients, cut-corner obsidian cards with specular top highlights, and ambient radial glow lights running at 30 fps.
+- **Four hero KPI cards**: 3x5 pixel numerals smoothly animated with `createTransition`, live glowing mini area curves for CPU and Memory, a multi-segment Memory ribbon (App, Wired, Compressed, Cached), an animated RX/TX network packet comet stream scaled by live throughput, and gradient Storage bars.
+- **Interactive spline telemetry chart (`1` / `2` / `3`)**: Multi-layer Bayer-dithered curves with 1/8th-cell anti-aliased ridges, a pulsing live edge beacon, and mouse-hover history scrubbing with a floating tooltip (`CPU`, `Network I/O`, `Memory Pressure`).
+- **Silicon Thermal Die map**: Every CPU core rendered as a shader-illuminated silicon tile on a wafer bed with animated thermal shimmer, ambient heat bleed, and mouse-hover per-core inspection.
+- **Ambient Telemetry Shader Wall (`w`)**: Full-screen reactive aurora/plasma shader driven by live CPU load, memory pressure, and network activity with a centered pixel HUD.
+- **Interactive Processes card**: Sortable, filterable `ps` table with inline color-coded CPU heat bars, stable PID tracking across refreshes, per-application grouping (`g`), process inspector (`Enter`, `c` to copy command), and confirmed signal delivery (`k` for `SIGTERM`, `SIGKILL`, `SIGINT`).
+- **Themes & accessibility**: Four built-in palettes (`Obsidian`, `Tokyo Night`, `Nord`, `Daylight`) cycled with `t`, responsive compact mode at `80x24`, automatic `NO_COLOR` support, `--demo`, and `--json` stdout output.
 
 ## Requirements
 
@@ -34,16 +34,11 @@ npm run dev
 npm run demo
 ```
 
-Compile to a native executable (~2.3 MB, starts in ~2 ms):
+Compile to a native executable (~2.4 MB, starts in ~2 ms) and install to `~/.local/bin/tuitop`:
 
 ```bash
 npm run build
 ./bin/tuitop
-```
-
-Install the native binary to `~/.local/bin/tuitop`:
-
-```bash
 npm run install:local
 ```
 
@@ -63,6 +58,9 @@ tuitop [options]
 
 | Key | Action |
 | --- | --- |
+| `1` / `2` / `3` | Switch main spline chart (`CPU`, `Network I/O`, `Memory`) |
+| `w` | Toggle full-screen ambient telemetry shader wall |
+| Mouse hover | Scrub main chart history and inspect Silicon Die core tiles |
 | `Up` / `Down` / `PgUp` / `PgDn` / wheel | Move selection in process table |
 | `/` | Filter processes by name, app, user, or PID |
 | `s` | Cycle sort column (CPU, MEM, PID, NAME, TIME) |
@@ -75,7 +73,7 @@ tuitop [options]
 | `+` / `-` | Decrease or increase sampling interval |
 | `t` | Cycle color theme |
 | `?` | Toggle keybinding help dialog |
-| `Esc` | Clear active filter or close open dialog |
+| `Esc` | Clear active filter, exit wall mode, or close open dialog |
 | `q` / `Ctrl+C` | Quit |
 
 ## Development
@@ -89,10 +87,10 @@ npm run check     # Run typecheck, tests, and native build
 
 ## Architecture
 
+- `src/pixel.ts`: Bayer-dithered half-block pixel framebuffer, 1/8th-cell anti-aliased curves, radial glows, 3x5 pixel typography, Silicon Die thermal shader, packet-flow comets, and full-screen telemetry shader wall.
 - `src/parsers.ts`: Pure, fixture-tested parsers for macOS (`vm_stat`, `sysctl`, `netstat`, `df`, `ps`) and Linux (`/proc/meminfo`, `/proc/net/dev`, `df`, `ps`).
 - `src/collector.ts`: Async non-blocking system sampler and deterministic demo telemetry source.
-- `src/charts.ts`: Surface-preserving braille area graph, mirrored dual RX/TX graph, and segmented memory bar.
-- `src/state.ts`: Pure state transitions, filtering, sorting, app grouping, and stable PID tracking.
-- `src/themes.ts`: Four curated color palettes and load gradient helpers.
-- `src/view.ts`: Responsive multi-panel layout and overlay dialogs using `tui`.
-- `src/app.ts`: CLI flag parser, keyboard controller, sampling loop, and `runApp` bootstrap.
+- `src/state.ts`: Pure state transitions, filtering, sorting, app grouping, chart/wall modes, and stable PID tracking.
+- `src/themes.ts`: Four curated color palettes and thermal color ramp helpers.
+- `src/view.ts`: Responsive pixel-composited dashboard layout, mouse tooltips, and overlay dialogs using `tui`.
+- `src/app.ts`: CLI flag parser, keyboard controller, 30 fps render loop, async sampling timer, and `runApp` bootstrap.
