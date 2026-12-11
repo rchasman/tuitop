@@ -116,10 +116,16 @@ function drawRightText(
   y: number,
   value: string,
   style: StyleInput,
+  minX = rect.x,
 ): void {
-  const w = widthOf(value)
-  const x = Math.max(rect.x, rect.x + rect.columns - w)
-  text(frame, x, y, truncate(value, rect.columns), style)
+  const avail = rect.x + rect.columns - minX
+  if (avail <= 0) {
+    return
+  }
+  const clipped = truncate(value, avail)
+  const w = widthOf(clipped)
+  const x = Math.max(minX, rect.x + rect.columns - w)
+  text(frame, x, y, clipped, style)
 }
 
 /** Linearly samples a history series `back` steps from its newest value. */
@@ -338,12 +344,15 @@ export function createViewRenderer(): ViewRenderer {
   const braille = createBrailleRenderer()
   const curveHeights = new Float32Array(1024)
 
-  // Smooth spring/easing transitions for hero KPIs and per-core thermal tiles.
+  // Smooth spring/easing transitions for hero KPIs, ambient wall shader, and per-core thermal tiles.
   const cpuShown = createTransition(0, { duration: 420 })
   const memShown = createTransition(0, { duration: 420 })
   const rxShown = createTransition(0, { duration: 420 })
   const loadShown = createTransition(0, { duration: 420 })
   const netPeakScale = createTransition(64 * 1024, { duration: 550 })
+  const wallCpuSmooth = createTransition(0.2, { duration: 1100 })
+  const wallMemSmooth = createTransition(0.5, { duration: 1100 })
+  const wallNetSmooth = createTransition(0.2, { duration: 1100 })
   let coreTransitions: Transition[] = []
 
   const plot: PlotMeta = {
@@ -595,50 +604,54 @@ export function createViewRenderer(): ViewRenderer {
     const bold = panelStyle(palette, { fg: palette.fg, bold: true })
 
     // 1. CPU labels
-    text(frame, cpuCard.x + 2, cpuCard.y + 1, "CPU", bold, cpuCard)
+    const cpuEnd = text(frame, cpuCard.x + 2, cpuCard.y + 1, "CPU", bold, cpuCard) + 1
     drawRightText(
       frame,
       { x: cpuCard.x, y: cpuCard.y + 1, columns: cpuCard.columns - 2, rows: 1 },
       cpuCard.y + 1,
-      `usr ${Math.round(snap.cpu.user * 100)}%  sys ${Math.round(snap.cpu.sys * 100)}%`,
+      `usr ${Math.round(snap.cpu.user * 100)}% sys ${Math.round(snap.cpu.sys * 100)}%`,
       faint,
+      cpuEnd,
     )
 
     // 2. Memory labels
-    text(frame, memCard.x + 2, memCard.y + 1, "Memory", bold, memCard)
-    text(
-      frame,
-      memCard.x + 9,
-      memCard.y + 1,
-      `/ ${formatBytesCompact(snap.memory.totalBytes)}`,
-      faint,
-      memCard,
-    )
+    let memEnd = text(frame, memCard.x + 2, memCard.y + 1, "Memory", bold, memCard) + 1
+    const memPctStr = formatPercent(kpi.memRatio, 0)
+    const memCapStr = `/ ${formatBytesCompact(snap.memory.totalBytes)}`
+    if (memEnd + widthOf(memCapStr) + widthOf(memPctStr) + 2 < memCard.x + memCard.columns - 2) {
+      memEnd = text(frame, memEnd, memCard.y + 1, memCapStr, faint, memCard) + 1
+    }
     drawRightText(
       frame,
       { x: memCard.x, y: memCard.y + 1, columns: memCard.columns - 2, rows: 1 },
       memCard.y + 1,
-      formatPercent(kpi.memRatio, 0),
+      memPctStr,
       panelStyle(palette, { fg: loadColor(kpi.memRatio, palette), bold: true }),
+      memEnd,
     )
 
     // 3. Network labels
-    text(frame, netCard.x + 2, netCard.y + 1, "Network", bold, netCard)
-    text(frame, netCard.x + 10, netCard.y + 1, snap.network.interfaceName, faint, netCard)
+    let netEnd = text(frame, netCard.x + 2, netCard.y + 1, "Network", bold, netCard) + 1
+    const txLabel = `▲ ${formatRate(snap.network.txBytesPerSec)}`
+    if (netEnd + widthOf(snap.network.interfaceName) + widthOf(txLabel) + 2 < netCard.x + netCard.columns - 2) {
+      netEnd = text(frame, netEnd, netCard.y + 1, snap.network.interfaceName, faint, netCard) + 1
+    }
     drawRightText(
       frame,
       { x: netCard.x, y: netCard.y + 1, columns: netCard.columns - 2, rows: 1 },
       netCard.y + 1,
-      `▲ ${formatRate(snap.network.txBytesPerSec)}`,
+      txLabel,
       panelStyle(palette, { fg: palette.netTx }),
+      netEnd,
     )
-    if (netCard.columns >= 26) {
+    if (netCard.columns >= 28) {
       drawRightText(
         frame,
         { x: netCard.x, y: netCard.y + 2, columns: netCard.columns - 2, rows: 1 },
         netCard.y + 2,
         `rx ${formatBytesCompact(snap.network.rxTotalBytes)}`,
         faint,
+        netCard.x + 20,
       )
       drawRightText(
         frame,
@@ -646,17 +659,19 @@ export function createViewRenderer(): ViewRenderer {
         netCard.y + 3,
         `tx ${formatBytesCompact(snap.network.txTotalBytes)}`,
         faint,
+        netCard.x + 20,
       )
     }
 
     // 4. Storage & Load labels
-    text(frame, diskCard.x + 2, diskCard.y + 1, "Storage", bold, diskCard)
+    const storEnd = text(frame, diskCard.x + 2, diskCard.y + 1, "Storage", bold, diskCard) + 1
     drawRightText(
       frame,
       { x: diskCard.x, y: diskCard.y + 1, columns: diskCard.columns - 2, rows: 1 },
       diskCard.y + 1,
       `load ${kpi.loadVal.toFixed(2)}`,
       muted,
+      storEnd,
     )
     const disks = snap.disks.slice(0, 2)
     for (let i = 0; i < disks.length; i++) {
@@ -668,13 +683,16 @@ export function createViewRenderer(): ViewRenderer {
       if (rowY >= diskCard.y + diskCard.rows - 1) {
         break
       }
-      text(frame, diskCard.x + 2, rowY, truncate(d.label, diskCard.columns - 14), muted, diskCard)
+      const statStr = `${formatBytesCompact(d.usedBytes)}/${formatBytesCompact(d.totalBytes)}`
+      const labelRoom = Math.max(4, diskCard.columns - widthOf(statStr) - 5)
+      const labelEnd = text(frame, diskCard.x + 2, rowY, truncate(d.label, labelRoom), muted, diskCard) + 1
       drawRightText(
         frame,
         { x: diskCard.x, y: rowY, columns: diskCard.columns - 2, rows: 1 },
         rowY,
-        `${formatBytesCompact(d.usedBytes)}/${formatBytesCompact(d.totalBytes)}`,
+        statStr,
         faint,
+        labelEnd,
       )
     }
   }
@@ -832,23 +850,28 @@ export function createViewRenderer(): ViewRenderer {
     let tx = rect.x + 2
     tx = text(frame, tx, rect.y + 1, chartModeLabel(state.chartMode), bold, rect) + 2
 
-    // Mode tabs [1:CPU] [2:NET] [3:MEM] [4:RIDGE]
+    // Mode tabs [1:CPU] [2:NET] [3:MEM] [4:RIDGE] (compact labels when narrow so all 4 fit)
+    const compactTabs = rect.columns < 64
     const modes: readonly (readonly [string, ChartMode, string])[] = [
-      ["1", "cpu", "CPU"],
-      ["2", "net", "NET"],
-      ["3", "mem", "MEM"],
-      ["4", "ridge", "RIDGE"],
+      ["1", "cpu", compactTabs ? "C" : "CPU"],
+      ["2", "net", compactTabs ? "N" : "NET"],
+      ["3", "mem", compactTabs ? "M" : "MEM"],
+      ["4", "ridge", compactTabs ? "R" : "RIDGE"],
     ]
     for (let i = 0; i < modes.length; i++) {
       const m = modes[i]
-      if (!m || tx + 8 > rect.x + rect.columns - 12) {
+      if (!m) {
+        continue
+      }
+      const pill = ` ${m[0]}:${m[2]} `
+      if (tx + widthOf(pill) > rect.x + rect.columns - 2) {
         continue
       }
       const active = state.chartMode === m[1]
       const style: StyleInput = active
         ? { bg: palette.accentBg, fg: palette.accentFg, bold: true }
         : panelStyle(palette, { fg: palette.faint })
-      tx = text(frame, tx, rect.y + 1, ` ${m[0]}:${m[2]} `, style, rect) + 1
+      tx = text(frame, tx, rect.y + 1, pill, style, rect) + 1
     }
 
     if (state.chartMode === "ridge") {
@@ -1544,12 +1567,25 @@ export function createViewRenderer(): ViewRenderer {
       return
     }
 
-    surface.drawTelemetryWall(stageRect, snap.cpu.total, memRatio, netNorm, frame.time / 1000, palette)
+    wallCpuSmooth.to(snap.cpu.total)
+    wallMemSmooth.to(memRatio)
+    wallNetSmooth.to(netNorm)
+    const smoothCpu = wallCpuSmooth.update(frame)
+    const smoothMem = wallMemSmooth.update(frame)
+    const smoothNet = wallNetSmooth.update(frame)
+    surface.drawTelemetryWall(
+      stageRect,
+      smoothCpu,
+      smoothMem,
+      smoothNet,
+      frame.delta || 33,
+      palette,
+    )
 
     // Floating center HUD card over the reactive shader wall.
     const hudRect = center(stageRect, clamp(stageRect.columns - 12, 38, 56), 10)
-    surface.card(hudRect, palette, thermalCoreHex(snap.cpu.total, palette), false)
-    const cpuLabel = `${(snap.cpu.total * 100).toFixed(1)}%`
+    surface.card(hudRect, palette, thermalCoreHex(smoothCpu, palette), false)
+    const cpuLabel = `${(smoothCpu * 100).toFixed(1)}%`
     surface.digits(hudRect.x + 3, (hudRect.y + 2) * 2 + 1, cpuLabel, palette.whiteHex)
     const memLabel = `${(snap.memory.usedBytes / (1024 * 1024 * 1024)).toFixed(1)}G`
     surface.digits(hudRect.x + Math.max(25, hudRect.columns - 23), (hudRect.y + 2) * 2 + 1, memLabel, palette.accentHex)
@@ -1609,14 +1645,15 @@ export function createViewRenderer(): ViewRenderer {
     surface.resize(frame.rect.columns, frame.rect.rows, palette.bgHex)
 
     const [headerRect, bodyOuter, footerRect] = split3(frame.rect, "rows", 1, -1, 1)
-    const compact = frame.rect.columns < 96 || frame.rect.rows < 24
-    const workspace = inset(bodyOuter, compact ? [0, 1] : [1, 2])
+    const wideLayout = frame.rect.columns >= 122 && frame.rect.rows >= 31
+    const mediumLayout = !wideLayout && frame.rect.columns >= 88 && frame.rect.rows >= 22
+    const workspace = inset(bodyOuter, wideLayout ? [1, 2] : [0, 1])
     const visible = selectVisibleProcesses(state)
     const selected = findSelectedProcess(state, visible)
     const smoothedCores = syncCoreTransitions(frame, state.snapshot.cpu.cores)
 
-    if (compact) {
-      const topH = clamp(Math.floor(workspace.rows * 0.36), 6, 8)
+    if (!wideLayout && !mediumLayout) {
+      const topH = clamp(Math.floor(workspace.rows * 0.34), 5, 7)
       const [topBand, procCard] = split2(workspace, "rows", topH, -1, 1)
       const [cpuCard, vitalsCard] = split2(topBand, "columns", -3, -2, 1)
 
@@ -1659,47 +1696,77 @@ export function createViewRenderer(): ViewRenderer {
 
       // Text & component pass
       drawHeader(frame, headerRect, state, palette)
-      text(frame, cpuCard.x + 2, cpuCard.y + 1, `CPU · ${formatPercent(state.snapshot.cpu.total)}`, panelStyle(palette, { fg: palette.fg, bold: true }))
+      const cpuTitleEnd =
+        text(
+          frame,
+          cpuCard.x + 2,
+          cpuCard.y + 1,
+          `CPU · ${formatPercent(state.snapshot.cpu.total)}`,
+          panelStyle(palette, { fg: palette.fg, bold: true }),
+          cpuCard,
+        ) + 1
       drawRightText(
         frame,
         { x: cpuCard.x, y: cpuCard.y + 1, columns: cpuCard.columns - 2, rows: 1 },
         cpuCard.y + 1,
         `usr ${Math.round(state.snapshot.cpu.user * 100)}% sys ${Math.round(state.snapshot.cpu.sys * 100)}%`,
         panelStyle(palette, { fg: palette.faint }),
+        cpuTitleEnd,
       )
 
-      text(
-        frame,
-        vitalsCard.x + 2,
-        vitalsCard.y + 1,
-        `MEM ${formatBytesCompact(mem.usedBytes)}/${formatBytesCompact(mem.totalBytes)}`,
-        panelStyle(palette, { fg: palette.fg, bold: true }),
-      )
+      const memTitleEnd =
+        text(
+          frame,
+          vitalsCard.x + 2,
+          vitalsCard.y + 1,
+          `MEM ${formatBytesCompact(mem.usedBytes)}/${formatBytesCompact(mem.totalBytes)}`,
+          panelStyle(palette, { fg: palette.fg, bold: true }),
+          vitalsCard,
+        ) + 1
       drawRightText(
         frame,
         { x: vitalsCard.x, y: vitalsCard.y + 1, columns: vitalsCard.columns - 2, rows: 1 },
         vitalsCard.y + 1,
         formatPercent(memRatio, 0),
         panelStyle(palette, { fg: loadColor(memRatio, palette), bold: true }),
+        memTitleEnd,
       )
       if (firstDisk && vitalsCard.rows >= 5) {
-        text(frame, vitalsCard.x + 2, vitalsCard.y + 3, truncate(`DSK ${firstDisk.label}`, vitalsCard.columns - 8), panelStyle(palette, { fg: palette.muted }))
+        const dskEnd =
+          text(
+            frame,
+            vitalsCard.x + 2,
+            vitalsCard.y + 3,
+            truncate(`DSK ${firstDisk.label}`, Math.max(4, vitalsCard.columns - 9)),
+            panelStyle(palette, { fg: palette.muted }),
+            vitalsCard,
+          ) + 1
         drawRightText(
           frame,
           { x: vitalsCard.x, y: vitalsCard.y + 3, columns: vitalsCard.columns - 2, rows: 1 },
           vitalsCard.y + 3,
           `${Math.round(firstDisk.ratio * 100)}%`,
           panelStyle(palette, { fg: palette.disk }),
+          dskEnd,
         )
       }
       if (vitalsCard.rows >= 6) {
-        text(frame, vitalsCard.x + 2, vitalsCard.y + 5, `▼${formatRate(state.snapshot.network.rxBytesPerSec)}`, panelStyle(palette, { fg: palette.netRx }))
+        const rxEnd =
+          text(
+            frame,
+            vitalsCard.x + 2,
+            vitalsCard.y + 5,
+            `▼${formatRate(state.snapshot.network.rxBytesPerSec)}`,
+            panelStyle(palette, { fg: palette.netRx }),
+            vitalsCard,
+          ) + 1
         drawRightText(
           frame,
           { x: vitalsCard.x, y: vitalsCard.y + 5, columns: vitalsCard.columns - 2, rows: 1 },
           vitalsCard.y + 5,
           `▲${formatRate(state.snapshot.network.txBytesPerSec)}`,
           panelStyle(palette, { fg: palette.netTx }),
+          rxEnd,
         )
       }
 
@@ -1709,9 +1776,32 @@ export function createViewRenderer(): ViewRenderer {
       return
     }
 
-    // Wide layout: 4 KPI pixel cards + Main Spline Chart & Silicon Die + Focal Process Card
-    const kpiH = workspace.rows >= 30 ? 7 : 6
-    const midH = clamp(Math.floor((workspace.rows - kpiH - 2) * 0.46), 9, 13)
+    if (mediumLayout) {
+      // Medium 2-band layout (88..121 cols or 22..30 rows): Chart + Die/Radar on top, Processes below.
+      const topH = clamp(Math.floor(workspace.rows * 0.46), 9, Math.max(9, workspace.rows - 9))
+      const [midBand, procCard] = split2(workspace, "rows", topH, -1, 1)
+      const [chartCard, dieCard] = split2(midBand, "columns", -5, -3, 1)
+
+      drawMainChartPixels(frame, chartCard, state, palette)
+      drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
+      surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
+
+      surface.flush(frame, frame.rect)
+      surface.flushEdges(frame)
+
+      drawHeader(frame, headerRect, state, palette)
+      drawMainChartText(frame, chartCard, state, palette)
+      drawDieCardText(frame, dieCard, state, smoothedCores, palette)
+      drawProcessesCard(frame, procCard, state, palette, visible, callbacks)
+      drawFooter(frame, footerRect, state, palette)
+      drawDialogs(frame, state, palette, selected, callbacks)
+      return
+    }
+
+    // Wide 3-band layout (>= 122 cols and >= 31 rows): 4 KPI pixel cards + Chart & Die/Radar + Processes
+    const kpiH = workspace.rows >= 33 ? 7 : 6
+    const maxMid = Math.max(9, workspace.rows - kpiH - 11)
+    const midH = clamp(Math.floor((workspace.rows - kpiH - 2) * 0.45), 9, Math.min(13, maxMid))
     const [kpiBand, midBand, procCard] = split3(workspace, "rows", kpiH, midH, -1, 1)
     const kpiRects = split4(kpiBand, "columns", -1, -1, -1, -1, 2)
     const [chartCard, dieCard] = split2(midBand, "columns", -5, -3, 2)

@@ -85,7 +85,7 @@ export interface PixelSurface {
     cpu: number,
     mem: number,
     netNorm: number,
-    timeSec: number,
+    deltaMs: number,
     palette: Palette,
   ) => void
   readonly mark: (frame: Frame, x: number, row: number, glyph: number, color: number) => void
@@ -118,6 +118,9 @@ export function createPixelSurface(): PixelSurface {
     lane: idx % 3,
     isTx: idx % 3 === 2,
   }))
+
+  // Continuously integrated phase for the ambient wall shader so CPU ticks never cause phase jumps.
+  let wallPhase = 0
 
   const resize = (columns: number, rows: number, bgHex: number) => {
     across = Math.max(0, columns)
@@ -435,9 +438,9 @@ export function createPixelSurface(): PixelSurface {
           const u = tileW > 1 ? (px / (tileW - 1)) * 2 - 1 : 0
           const v = tileH > 1 ? (py / (tileH - 1)) * 2 - 1 : 0
           const dist = Math.hypot(u, v)
-          // Subtle animated thermal wave across the silicon tile.
+          // Smooth fixed-frequency thermal shimmer (amplitude scales with load, never jumps phase).
           const shimmer =
-            0.08 * Math.sin(timeSec * (2.0 + usage * 5.0) + i * 1.3 + u * 2.2 - v * 1.8)
+            (0.05 + usage * 0.06) * Math.sin(timeSec * 2.2 + i * 1.3 + u * 2.2 - v * 1.8)
           const centerWeight = clamp(1 - dist * 0.68 + shimmer, 0, 1)
           let pixelColor = mixHex(baseColor, hotCenter, centerWeight * (0.35 + usage * 0.65))
           if (isHovered) {
@@ -504,39 +507,51 @@ export function createPixelSurface(): PixelSurface {
 
   /**
    * Full-screen reactive aurora/plasma telemetry shader (toggled with `w`).
-   * Driven directly by live CPU load, memory pressure, and network throughput.
+   * Integrates phase continuously from `deltaMs` and takes smoothed telemetry values so CPU ticks
+   * modulate flow and color smoothly with zero phase jitter.
    */
   const drawTelemetryWall = (
     rect: Rect,
     cpu: number,
     mem: number,
     netNorm: number,
-    timeSec: number,
+    deltaMs: number,
     palette: Palette,
   ) => {
     const w = Math.max(1, rect.columns)
     const h = Math.max(1, rect.rows * 2)
-    const speed = 0.55 + cpu * 2.2
-    const t = timeSec * speed
-    const hotColor = thermalCoreHex(cpu, palette)
+    const dt = clamp(deltaMs / 1000, 0.004, 0.06)
+    const smoothCpu = clamp(cpu, 0, 1)
+    const smoothMem = clamp(mem, 0, 1)
+    const smoothNet = clamp(netNorm, 0, 1)
+
+    wallPhase += dt * (0.45 + smoothCpu * 0.85)
+    const t = wallPhase
+
+    const hotColor = thermalCoreHex(smoothCpu, palette)
     const coolColor = palette.netRxHex
     const deepColor = palette.violetHex
+    const rippleFreq = 5.2 + smoothNet * 1.8
+    const bandWidth = 0.17 + smoothMem * 0.14
+    const centerX = 0.85 + 0.22 * Math.sin(t * 0.35)
 
     for (let py = 0; py < h; py++) {
       const v = py / h
+      const rowOffset = (rect.y * 2 + py) * across + rect.x
       for (let px = 0; px < w; px++) {
         const u = px / h
         const wave =
-          Math.sin(u * 4.2 + t * 0.9) +
-          Math.sin((v * 3.8 - t * 0.7) * 1.25) +
-          Math.sin((u + v) * 3.1 + t * 0.55) +
-          Math.sin(Math.hypot(u - 0.85 - 0.25 * Math.sin(t * 0.4), v - 0.5) * (6 + netNorm * 4) - t * 1.4)
-        const norm = 0.5 + 0.5 * Math.sin(wave * 1.15)
-        const ribbon = Math.exp(-(((v - 0.52 + 0.22 * Math.sin(u * 2.4 + t * 0.8)) / (0.14 + mem * 0.16)) ** 2))
-        let color = mixHex(palette.bgHex, deepColor, norm * 0.35)
-        color = mixHex(color, coolColor, (1 - norm) * ribbon * 0.55)
-        color = mixHex(color, hotColor, clamp(ribbon * (0.35 + cpu * 0.65) * norm, 0, 1))
-        pixels[(rect.y * 2 + py) * across + rect.x + px] = SMOOTH | color
+          Math.sin(u * 3.4 + t * 0.8) +
+          Math.sin(v * 3.8 - t * 0.65) +
+          Math.sin((u + v) * 2.6 + t * 0.45) +
+          0.75 * Math.sin(Math.hypot(u - centerX, v - 0.5) * rippleFreq - t * 1.1)
+        const norm = 0.5 + 0.5 * Math.sin(wave * 0.95)
+        const crest = 0.52 + 0.18 * Math.sin(u * 2.1 + t * 0.65)
+        const ribbon = Math.exp(-(((v - crest) / bandWidth) ** 2))
+        let color = mixHex(palette.bgHex, deepColor, norm * 0.38)
+        color = mixHex(color, coolColor, (1 - norm) * ribbon * 0.58)
+        color = mixHex(color, hotColor, clamp(ribbon * (0.3 + smoothCpu * 0.65) * norm, 0, 1))
+        pixels[rowOffset + px] = SMOOTH | color
       }
     }
   }

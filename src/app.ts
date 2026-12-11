@@ -1,4 +1,4 @@
-import { type AppOptions, type Frame, type Key, matchesShortcut, runApp } from "tui"
+import { type AppOptions, type Frame, type Key, matchesShortcut, runApp, type TerminalOutput } from "tui"
 import { createDemoSource, createLiveSource, type SystemSource } from "./collector.ts"
 import {
   adjustInterval,
@@ -367,6 +367,69 @@ function printHelp(): void {
   process.stdout.write(`${lines.join("\n")}\n`)
 }
 
+/**
+ * Wraps `process.stderr` so terminal resizes always fire `on("resize")` under both Node.js and
+ * `scriptc` native executables (where `TIOCGWINSZ` updates `columns`/`rows` live without emitting
+ * Node's `"resize"` event).
+ */
+function createLiveResizeOutput(stream: typeof process.stderr): {
+  readonly output: TerminalOutput
+  readonly stop: () => void
+} {
+  const listeners = new Set<() => void>()
+  let lastCols = stream.columns || 80
+  let lastRows = stream.rows || 24
+
+  const notifyIfChanged = () => {
+    const cols = stream.columns || 80
+    const rows = stream.rows || 24
+    if (cols !== lastCols || rows !== lastRows) {
+      lastCols = cols
+      lastRows = rows
+      for (const fn of listeners) {
+        fn()
+      }
+    }
+  }
+
+  stream.on("resize", notifyIfChanged)
+  const poll = setInterval(notifyIfChanged, 50)
+
+  const output: TerminalOutput = {
+    get columns() {
+      return stream.columns || 80
+    },
+    get rows() {
+      return stream.rows || 24
+    },
+    get isTTY() {
+      return stream.isTTY
+    },
+    write: (data: Uint8Array | string) => {
+      stream.write(data)
+    },
+    on: (event: "resize", listener: () => void) => {
+      if (event === "resize") {
+        listeners.add(listener)
+      }
+    },
+    off: (event: "resize", listener: () => void) => {
+      if (event === "resize") {
+        listeners.delete(listener)
+      }
+    },
+  }
+
+  return {
+    output,
+    stop: () => {
+      clearInterval(poll)
+      stream.off("resize", notifyIfChanged)
+      listeners.clear()
+    },
+  }
+}
+
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
   const config = parseCliArgs(argv)
   if (config.help) {
@@ -445,15 +508,17 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     timer = setInterval(sampleOnce, intervalMs)
   }
 
+  const resizeOutput = createLiveResizeOutput(process.stderr)
   const opts = controller.appOptions()
   const runOpts: AppOptions = process.env["NO_COLOR"]
-    ? { ...opts, output: process.stderr, fps: 30, colors: "none" }
-    : { ...opts, output: process.stderr, fps: 30 }
+    ? { ...opts, output: resizeOutput.output, fps: 30, colors: "none" }
+    : { ...opts, output: resizeOutput.output, fps: 30 }
   appHandle = runApp(runOpts)
 
   startTimer(initialState.intervalMs)
   const code = await appHandle.done()
   stopTimer()
+  resizeOutput.stop()
   process.exit(code)
 }
 
