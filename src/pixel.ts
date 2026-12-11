@@ -48,6 +48,8 @@ export interface PacketParticle {
 export interface PixelSurface {
   readonly resize: (columns: number, rows: number, bgHex: number) => void
   readonly dot: (x: number, y: number, color: number, alpha: number) => void
+  readonly dotSmooth: (x: number, y: number, color: number) => void
+  readonly cellColor: (col: number, row: number) => number
   readonly block: (left: number, top: number, right: number, bottom: number, color: number) => void
   readonly card: (rect: Rect, palette: Palette, accentHex?: number, cutCorners?: boolean) => void
   readonly glow: (x: number, y: number, radius: number, color: number, strength: number, clip: PixelClip) => void
@@ -65,14 +67,6 @@ export interface PixelSurface {
     highlightHex: number,
     fade?: number,
   ) => void
-  readonly drawThermalDie: (
-    rect: Rect,
-    cores: readonly number[],
-    timeSec: number,
-    pointerX: number,
-    pointerY: number,
-    palette: Palette,
-  ) => { readonly hoveredCore: number; readonly hoveredUsage: number }
   readonly drawPacketFlow: (
     rect: Rect,
     rxRate: number,
@@ -90,19 +84,12 @@ export interface PixelSurface {
   ) => void
   readonly mark: (frame: Frame, x: number, row: number, glyph: number, color: number) => void
   readonly flush: (frame: Frame, rect: Rect) => void
-  readonly flushEdges: (frame: Frame) => void
 }
 
 export function createPixelSurface(): PixelSurface {
   let pixels = new Uint32Array(0)
   let across = 0
   let down = 0
-
-  const edgeX = new Int32Array(8192)
-  const edgeY = new Float32Array(8192)
-  const edgeColor = new Uint32Array(8192)
-  const edgeAbove = new Uint32Array(8192)
-  let edgeCount = 0
 
   // Deterministic pseudo-random generator for smooth packet comets.
   let seed = 42
@@ -129,7 +116,6 @@ export function createPixelSurface(): PixelSurface {
       pixels = new Uint32Array(across * down)
     }
     pixels.fill(bgHex & MASK_RGB)
-    edgeCount = 0
   }
 
   const dot = (x: number, y: number, color: number, alpha: number) => {
@@ -145,6 +131,24 @@ export function createPixelSurface(): PixelSurface {
     }
     const base = (pixels[at] ?? 0) & MASK_RGB
     pixels[at] = SMOOTH | mixHex(base, color & MASK_RGB, alpha)
+  }
+
+  const dotSmooth = (x: number, y: number, color: number) => {
+    const px = Math.floor(x)
+    const py = Math.floor(y)
+    if (px < 0 || py < 0 || px >= across || py >= down) {
+      return
+    }
+    pixels[py * across + px] = SMOOTH | (color & MASK_RGB)
+  }
+
+  const cellColor = (col: number, row: number): number => {
+    if (col < 0 || row < 0 || col >= across || row * 2 + 1 >= down) {
+      return 0
+    }
+    const top = (pixels[row * 2 * across + col] ?? 0) & MASK_RGB
+    const bot = (pixels[(row * 2 + 1) * across + col] ?? 0) & MASK_RGB
+    return mixHex(top, bot, 0.5)
   }
 
   const block = (left: number, top: number, right: number, bottom: number, color: number) => {
@@ -297,7 +301,8 @@ export function createPixelSurface(): PixelSurface {
   }
 
   /**
-   * Bayer-dithered glowing area fill under a curve, plus 1/8th-cell anti-aliased edge registration.
+   * Bayer-dithered glowing area fill under a curve (top contour is traced cleanly on BrailleOverlay
+   * at 2x4 sub-pixel resolution for smooth diagonals at every angle).
    */
   const curve = (
     left: number,
@@ -307,151 +312,23 @@ export function createPixelSurface(): PixelSurface {
     seriesHeights: Float32Array,
     color: number,
     fill: number,
-    highlightHex: number,
+    _highlightHex: number,
     fade = 0,
   ) => {
     const bottom = top + height
-    const bright = mixHex(color, highlightHex, 0.42)
     for (let x = 0; x < width; x++) {
       const rawLine = seriesHeights[x] ?? bottom
       const line = Math.max(top, Math.min(bottom - 0.25, rawLine))
       const share = fade > 0 && x < fade ? x / fade : 1
-      const lineRow = Math.min(down - 1, Math.max(0, Math.floor(line)))
-      const above = (pixels[lineRow * across + left + x] ?? 0) & MASK_RGB
       for (let y = Math.floor(line); y < bottom; y++) {
         const under = y + 0.5 - line
         if (under > 0) {
           const depth = under / Math.max(1, bottom - line)
-          const alpha = fill * (1 - depth) ** 1.65 + 0.68 * Math.exp(-under / 1.35)
-          dot(left + x, y, color, Math.min(0.96, alpha) * share)
-        }
-      }
-      if (edgeCount < edgeX.length) {
-        edgeX[edgeCount] = left + x
-        edgeY[edgeCount] = line
-        edgeColor[edgeCount] = mixHex(above, bright, share)
-        edgeAbove[edgeCount] = above
-        edgeCount += 1
-      }
-    }
-  }
-
-  /**
-   * Shader-illuminated silicon core die map: each CPU core is a luminous tile on a dark wafer
-   * substrate with animated heat shimmer and interactive mouse hover.
-   */
-  const drawThermalDie = (
-    rect: Rect,
-    cores: readonly number[],
-    timeSec: number,
-    pointerX: number,
-    pointerY: number,
-    palette: Palette,
-  ): { readonly hoveredCore: number; readonly hoveredUsage: number } => {
-    const count = cores.length
-    if (count === 0 || rect.columns < 12 || rect.rows < 5) {
-      return { hoveredCore: -1, hoveredUsage: 0 }
-    }
-
-    const padX = 2
-    const topPx = (rect.y + 3) * 2
-    const bottomPx = (rect.y + rect.rows - 2) * 2
-    const leftPx = rect.x + padX
-    const rightPx = rect.x + rect.columns - padX
-    const availW = rightPx - leftPx
-    const availH = bottomPx - topPx
-    if (availW < 8 || availH < 4) {
-      return { hoveredCore: -1, hoveredUsage: 0 }
-    }
-
-    // Choose grid dimensions that keep core tiles visually square-ish on the silicon die.
-    let gridCols = Math.ceil(Math.sqrt(count * (availW / Math.max(1, availH))))
-    gridCols = clamp(gridCols, 2, Math.min(count, Math.max(2, Math.floor(availW / 3))))
-    const gridRows = Math.ceil(count / gridCols)
-
-    const gapX = availW >= gridCols * 5 ? 1 : 1
-    const gapY = availH >= gridRows * 4 ? 1 : 1
-    const tileW = Math.max(2, Math.floor((availW - gapX * (gridCols - 1)) / gridCols))
-    const tileH = Math.max(2, Math.floor((availH - gapY * (gridRows - 1)) / gridRows))
-
-    const totalW = gridCols * tileW + (gridCols - 1) * gapX
-    const totalH = gridRows * tileH + (gridRows - 1) * gapY
-    const originX = leftPx + Math.floor((availW - totalW) / 2)
-    const originY = topPx + Math.floor((availH - totalH) / 2)
-
-    const dieClip: PixelClip = {
-      left: rect.x + 1,
-      top: (rect.y + 2) * 2,
-      right: rect.x + rect.columns - 1,
-      bottom: (rect.y + rect.rows - 1) * 2,
-    }
-
-    // Subtle wafer substrate bed underneath the core tiles.
-    block(
-      originX - 1,
-      originY - 1,
-      originX + totalW + 1,
-      originY + totalH + 1,
-      mixHex(palette.panelHex, palette.bgHex, 0.55),
-    )
-
-    let hoveredCore = -1
-    let hoveredUsage = 0
-
-    // Pass 1: radiate ambient thermal glow from busy cores onto the wafer substrate.
-    for (let i = 0; i < count; i++) {
-      const usage = clamp(cores[i] ?? 0, 0, 1)
-      if (usage < 0.25) {
-        continue
-      }
-      const col = i % gridCols
-      const row = Math.floor(i / gridCols)
-      const cx = originX + col * (tileW + gapX) + tileW * 0.5
-      const cy = originY + row * (tileH + gapY) + tileH * 0.5
-      const pulse = 0.85 + 0.15 * Math.sin(timeSec * 3.2 + i * 0.9)
-      glow(cx, cy, Math.max(tileW, tileH) * 1.45, thermalCoreHex(usage, palette), usage * 0.34 * pulse, dieClip)
-    }
-
-    // Pass 2: draw each core die tile with an internal plasma/thermal gradient shader.
-    for (let i = 0; i < count; i++) {
-      const usage = clamp(cores[i] ?? 0, 0, 1)
-      const col = i % gridCols
-      const row = Math.floor(i / gridCols)
-      const tx = originX + col * (tileW + gapX)
-      const ty = originY + row * (tileH + gapY)
-
-      const isHovered =
-        pointerX >= tx &&
-        pointerX < tx + tileW &&
-        pointerY * 2 >= ty - 1 &&
-        pointerY * 2 < ty + tileH
-      if (isHovered) {
-        hoveredCore = i
-        hoveredUsage = usage
-      }
-
-      const baseColor = thermalCoreHex(usage, palette)
-      const hotCenter = mixHex(baseColor, palette.whiteHex, 0.25 + usage * 0.3)
-
-      for (let py = 0; py < tileH; py++) {
-        for (let px = 0; px < tileW; px++) {
-          const u = tileW > 1 ? (px / (tileW - 1)) * 2 - 1 : 0
-          const v = tileH > 1 ? (py / (tileH - 1)) * 2 - 1 : 0
-          const dist = Math.hypot(u, v)
-          // Smooth fixed-frequency thermal shimmer (amplitude scales with load, never jumps phase).
-          const shimmer =
-            (0.05 + usage * 0.06) * Math.sin(timeSec * 2.2 + i * 1.3 + u * 2.2 - v * 1.8)
-          const centerWeight = clamp(1 - dist * 0.68 + shimmer, 0, 1)
-          let pixelColor = mixHex(baseColor, hotCenter, centerWeight * (0.35 + usage * 0.65))
-          if (isHovered) {
-            pixelColor = mixHex(pixelColor, palette.whiteHex, 0.42)
-          }
-          dot(tx + px, ty + py, pixelColor, 0.999)
+          const alpha = fill * (1 - depth) ** 1.65 + 0.58 * Math.exp(-under / 1.4)
+          dot(left + x, y, color, Math.min(0.92, alpha) * share)
         }
       }
     }
-
-    return { hoveredCore, hoveredUsage }
   }
 
   /**
@@ -585,27 +462,11 @@ export function createPixelSurface(): PixelSurface {
     }
   }
 
-  /** Renders 1/8th-cell anti-aliased ridge glyphs over the flushed pixel curves. */
-  const flushEdges = (frame: Frame) => {
-    for (let i = 0; i < edgeCount; i++) {
-      const x = edgeX[i] ?? 0
-      const y = (edgeY[i] ?? 0) / 2
-      const cell = Math.floor(y)
-      const filled = Math.round((1 - (y - cell)) * 8)
-      if (filled <= 0) {
-        continue
-      }
-      if (cell < 0 || cell >= frame.rect.rows || x < 0 || x >= frame.rect.columns) {
-        continue
-      }
-      const style = frame.styles.rgb(edgeColor[i] ?? 0, edgeAbove[i] ?? 0)
-      setCell(frame.cells, x, cell, UPPER + filled, style)
-    }
-  }
-
   return {
     resize,
     dot,
+    dotSmooth,
+    cellColor,
     block,
     card,
     glow,
@@ -613,11 +474,9 @@ export function createPixelSurface(): PixelSurface {
     segmentedBar,
     digits,
     curve,
-    drawThermalDie,
     drawPacketFlow,
     drawTelemetryWall,
     mark,
     flush,
-    flushEdges,
   }
 }
