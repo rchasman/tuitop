@@ -14,6 +14,7 @@ import {
   setSort,
   setStatus,
   toggleGroupByApp,
+  toggleProcesses,
   toggleRightPanelMode,
   toggleSortDir,
   toggleWallMode,
@@ -27,6 +28,7 @@ export interface CliConfig {
   readonly demo: boolean
   readonly json: boolean
   readonly help: boolean
+  readonly showProcesses: boolean
   readonly intervalMs: number
   readonly themeIndex: number
 }
@@ -35,6 +37,7 @@ export function parseCliArgs(argv: readonly string[]): CliConfig {
   let demo = false
   let json = false
   let help = false
+  let showProcesses = false
   let intervalMs = 1000
   let themeIndex = 0
 
@@ -44,6 +47,10 @@ export function parseCliArgs(argv: readonly string[]): CliConfig {
       demo = true
     } else if (arg === "--json") {
       json = true
+    } else if (arg === "--procs") {
+      showProcesses = true
+    } else if (arg === "--no-procs" || arg === "--minimal") {
+      showProcesses = false
     } else if (arg === "-h" || arg === "--help") {
       help = true
     } else if (arg === "--interval" && i + 1 < argv.length) {
@@ -58,7 +65,7 @@ export function parseCliArgs(argv: readonly string[]): CliConfig {
     }
   }
 
-  return { demo, json, help, intervalMs, themeIndex }
+  return { demo, json, help, showProcesses, intervalMs, themeIndex }
 }
 
 function sendProcessSignal(
@@ -229,6 +236,11 @@ export function createController(
       return false
     }
 
+    if (key.name === "tab") {
+      update(toggleProcesses(state))
+      return true
+    }
+
     if (key.name !== "char") {
       return false
     }
@@ -239,18 +251,22 @@ export function createController(
       return true
     }
     if (ch === "1") {
-      update(setChartMode(state, "cpu"))
+      update(setChartMode(state, "iso"))
       return true
     }
     if (ch === "2") {
-      update(setChartMode(state, "net"))
+      update(setChartMode(state, "cpu"))
       return true
     }
     if (ch === "3") {
-      update(setChartMode(state, "mem"))
+      update(setChartMode(state, "net"))
       return true
     }
     if (ch === "4") {
+      update(setChartMode(state, "mem"))
+      return true
+    }
+    if (ch === "5") {
       update(setChartMode(state, "ridge"))
       return true
     }
@@ -258,12 +274,16 @@ export function createController(
       update(toggleRightPanelMode(state))
       return true
     }
+    if (ch === "v") {
+      update(toggleProcesses(state))
+      return true
+    }
     if (ch === "w") {
       update(toggleWallMode(state))
       return true
     }
     if (ch === "/") {
-      update({ ...state, filterActive: true })
+      update({ ...state, showProcesses: true, filterActive: true })
       return true
     }
     if (ch === "?") {
@@ -360,6 +380,7 @@ function printHelp(): void {
     "Options:",
     "  --demo              Run with deterministic simulated telemetry",
     "  --json              Sample once and write JSON snapshot to stdout",
+    "  --procs             Start with Processes table expanded (toggle anytime with v/Tab)",
     "  --interval <sec>    Refresh cadence in seconds (default: 1.0)",
     "  --theme <name>      Theme: obsidian, tokyo-night, nord, daylight",
     "  -h, --help          Show this help",
@@ -458,6 +479,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     intervalMs: config.intervalMs,
     themeIndex: config.themeIndex,
     demoMode: config.demo,
+    showProcesses: config.showProcesses,
   })
 
   let timer: ReturnType<typeof setInterval> | null = null

@@ -1,6 +1,6 @@
 export type SortKey = "cpu" | "mem" | "pid" | "name" | "time"
 export type SortDir = "desc" | "asc"
-export type ChartMode = "cpu" | "net" | "mem" | "ridge"
+export type ChartMode = "iso" | "cpu" | "net" | "mem" | "ridge"
 export type RightPanelMode = "die" | "radar"
 export type WallStyle = "aurora" | "ridge"
 
@@ -112,6 +112,7 @@ export interface AppState {
   readonly sortDir: SortDir
   readonly chartMode: ChartMode
   readonly rightPanelMode: RightPanelMode
+  readonly showProcesses: boolean
   readonly wallMode: boolean
   readonly wallStyle: WallStyle
   readonly filter: string

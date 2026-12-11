@@ -55,6 +55,7 @@ export function createInitialState(
     readonly intervalMs: number
     readonly themeIndex: number
     readonly demoMode: boolean
+    readonly showProcesses?: boolean
   },
 ): AppState {
   const mem = memRatios(snapshot)
@@ -77,8 +78,9 @@ export function createInitialState(
     history,
     sortKey: "cpu",
     sortDir: "desc",
-    chartMode: "cpu",
+    chartMode: "iso",
     rightPanelMode: "die",
+    showProcesses: options.showProcesses ?? false,
     wallMode: false,
     wallStyle: "aurora",
     filter: "",
@@ -285,6 +287,9 @@ export function toggleSortDir(state: AppState): AppState {
 }
 
 function chartModeTitle(mode: ChartMode): string {
+  if (mode === "iso") {
+    return "3D Isometric Topology"
+  }
   if (mode === "net") {
     return "Network I/O"
   }
@@ -311,7 +316,23 @@ export function toggleRightPanelMode(state: AppState): AppState {
   return {
     ...state,
     rightPanelMode: nextMode,
-    statusMessage: nextMode === "radar" ? "Panel: Braille Polar Radar" : "Panel: Silicon Thermal Die",
+    statusMessage: nextMode === "radar" ? "Panel: Braille Polar Radar" : "Panel: Hex Silicon Die",
+    statusKind: "info",
+  }
+}
+
+export function toggleProcesses(state: AppState): AppState {
+  const nextShow = !state.showProcesses
+  let nextModal = state.modal
+  if (!nextShow && state.modal !== "help") {
+    nextModal = "none"
+  }
+  return {
+    ...state,
+    showProcesses: nextShow,
+    filterActive: nextShow ? state.filterActive : false,
+    modal: nextModal,
+    statusMessage: nextShow ? "Processes panel shown" : "Processes hidden (press v to show)",
     statusKind: "info",
   }
 }

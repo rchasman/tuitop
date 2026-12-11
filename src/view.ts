@@ -34,9 +34,16 @@ import {
   formatUptime,
   padLeft,
 } from "./format.ts"
+import {
+  createBrailleOverlay,
+  drawHexSiliconDie,
+  drawIsoStageCallouts,
+  drawIsoSystemStage,
+  type IsoStageLabels,
+} from "./iso-system.ts"
 import { createPixelSurface, type PixelClip, type PixelSurface } from "./pixel.ts"
 import { findSelectedProcess, processRowId, selectVisibleProcesses } from "./state.ts"
-import { getPalette, loadColor, loadHex, type Palette, thermalCoreHex } from "./themes.ts"
+import { getPalette, loadColor, loadHex, mixHex, type Palette, thermalCoreHex } from "./themes.ts"
 import type { AppState, ChartMode, ProcessInfo, SignalChoice, SortKey } from "./types.ts"
 
 export interface ViewCallbacks {
@@ -192,6 +199,9 @@ function statusColor(kind: AppState["statusKind"], palette: Palette): Color {
 }
 
 function chartModeLabel(mode: ChartMode): string {
+  if (mode === "iso") {
+    return "System Topology"
+  }
   if (mode === "net") {
     return "Network I/O"
   }
@@ -220,9 +230,22 @@ function footerHints(state: AppState): readonly (readonly [string, string])[] {
       ["Esc", "clear/exit"],
     ]
   }
+  if (!state.showProcesses) {
+    return [
+      ["1-5", "view"],
+      ["d", "hex/radar"],
+      ["v", "procs"],
+      ["w", "wall"],
+      ["spc", "pause"],
+      ["t", "theme"],
+      ["?", "help"],
+      ["q", "quit"],
+    ]
+  }
   return [
-    ["1-4", "chart"],
-    ["d", "die/radar"],
+    ["1-5", "view"],
+    ["d", "hex/radar"],
+    ["v", "hide procs"],
     ["w", "wall"],
     ["/", "filter"],
     ["s", "sort"],
@@ -234,6 +257,22 @@ function footerHints(state: AppState): readonly (readonly [string, string])[] {
     ["?", "help"],
     ["q", "quit"],
   ]
+}
+
+function footerStatusText(state: AppState): string {
+  if (state.statusMessage.length > 0) {
+    return state.statusMessage
+  }
+  if (!state.showProcesses && state.snapshot.processes.length > 0) {
+    const hottest = state.snapshot.processes.reduce<ProcessInfo | null>(
+      (best, cur) => (!best || cur.cpu > best.cpu ? cur : best),
+      null,
+    )
+    if (hottest) {
+      return `top: ${hottest.name} ${hottest.cpu.toFixed(1)}%`
+    }
+  }
+  return ""
 }
 
 function chartAccentHex(mode: ChartMode, palette: Palette): number {
@@ -341,8 +380,11 @@ export interface ViewRenderer {
 
 export function createViewRenderer(): ViewRenderer {
   const surface: PixelSurface = createPixelSurface()
+  const overlay = createBrailleOverlay()
   const braille = createBrailleRenderer()
   const curveHeights = new Float32Array(1024)
+  let isoPhase = 0
+  let isoLabels: IsoStageLabels | null = null
 
   // Smooth spring/easing transitions for hero KPIs, ambient wall shader, and per-core thermal tiles.
   const cpuShown = createTransition(0, { duration: 420 })
@@ -443,7 +485,7 @@ export function createViewRenderer(): ViewRenderer {
 
     const hints = footerHints(state)
 
-    const statusText = state.statusMessage
+    const statusText = footerStatusText(state)
     const statusWidth = statusText.length > 0 ? widthOf(statusText) + 3 : 0
     const maxHintX = rect.x + rect.columns - statusWidth - 2
 
@@ -472,6 +514,29 @@ export function createViewRenderer(): ViewRenderer {
     }
   }
 
+  function traceBrailleCurveEdge(
+    left: number,
+    top: number,
+    width: number,
+    height: number,
+    seriesHeights: Float32Array,
+    colorHex: number,
+    palette: Palette,
+    priority = 4,
+  ): void {
+    if (width < 2) {
+      return
+    }
+    const bottom = top + height
+    const edgeHex = mixHex(colorHex, palette.whiteHex, 0.45)
+    let prevY = clamp(seriesHeights[0] ?? bottom, top, bottom - 0.25)
+    for (let x = 1; x < width; x++) {
+      const y = clamp(seriesHeights[x] ?? bottom, top, bottom - 0.25)
+      overlay.lineFromPx(left + x - 1, prevY, left + x, y, edgeHex, priority)
+      prevY = y
+    }
+  }
+
   function drawMiniSparkCurve(
     rect: Rect,
     left: number,
@@ -494,7 +559,8 @@ export function createViewRenderer(): ViewRenderer {
       const norm = clamp((val - min) / span, 0, 1)
       curveHeights[x] = top + height - 1 - norm * (height - 2)
     }
-    surface.curve(left, top, width, height, curveHeights, colorHex, 0.44, palette.whiteHex, Math.min(8, width >> 2))
+    surface.curve(left, top, width, height, curveHeights, colorHex, 0.36, palette.whiteHex, Math.min(8, width >> 2))
+    traceBrailleCurveEdge(left, top, width, height, curveHeights, colorHex, palette, 4)
     const endY = curveHeights[width - 1] ?? top + height - 1
     surface.glow(left + width - 1, endY, 3.2, colorHex, 0.6, {
       left: rect.x + 1,
@@ -701,12 +767,48 @@ export function createViewRenderer(): ViewRenderer {
     frame: Frame,
     rect: Rect,
     state: AppState,
+    smoothedCores: readonly number[],
     palette: Palette,
   ): void {
     const mode = state.chartMode
     const accentHex = chartAccentHex(mode, palette)
     surface.card(rect, palette, accentHex)
 
+    if (mode === "iso") {
+      plot.width = 0
+      plot.hoverAt = -1
+      const snap = state.snapshot
+      const memRatio =
+        snap.memory.totalBytes > 0 ? clamp(snap.memory.usedBytes / snap.memory.totalBytes, 0, 1) : 0
+      const netNorm = clamp(
+        Math.log10(1 + (snap.network.rxBytesPerSec + snap.network.txBytesPerSec) / 4096) / 5,
+        0,
+        1,
+      )
+      wallCpuSmooth.to(snap.cpu.total)
+      wallMemSmooth.to(memRatio)
+      wallNetSmooth.to(netNorm)
+      const sCpu = wallCpuSmooth.update(frame)
+      const sMem = wallMemSmooth.update(frame)
+      const sNet = wallNetSmooth.update(frame)
+      const dt = clamp((frame.delta || 33) / 1000, 0.004, 0.06)
+      isoPhase += dt * (0.65 + sCpu * 0.55)
+      isoLabels = drawIsoSystemStage(
+        surface,
+        overlay,
+        rect,
+        state,
+        smoothedCores,
+        sCpu,
+        sMem,
+        sNet,
+        isoPhase,
+        palette,
+      )
+      return
+    }
+
+    isoLabels = null
     if (mode === "ridge") {
       plot.width = 0
       plot.hoverAt = -1
@@ -785,10 +887,11 @@ export function createViewRenderer(): ViewRenderer {
       plot.height,
       curveHeights,
       plot.primaryHex,
-      0.4,
+      0.34,
       palette.whiteHex,
       Math.min(8, plot.width >> 3),
     )
+    traceBrailleCurveEdge(plot.left, plot.top, plot.width, plot.height, curveHeights, plot.primaryHex, palette, 4)
 
     for (let x = 0; x < plot.width; x++) {
       const back = ((plot.width - 1 - x) / Math.max(1, plot.width - 1)) * sampleSpan
@@ -801,10 +904,11 @@ export function createViewRenderer(): ViewRenderer {
       plot.height,
       curveHeights,
       plot.secondaryHex,
-      0.32,
+      0.28,
       palette.whiteHex,
       Math.min(8, plot.width >> 3),
     )
+    traceBrailleCurveEdge(plot.left, plot.top, plot.width, plot.height, curveHeights, plot.secondaryHex, palette, 5)
 
     const clip: PixelClip = {
       left: plot.left,
@@ -850,13 +954,14 @@ export function createViewRenderer(): ViewRenderer {
     let tx = rect.x + 2
     tx = text(frame, tx, rect.y + 1, chartModeLabel(state.chartMode), bold, rect) + 2
 
-    // Mode tabs [1:CPU] [2:NET] [3:MEM] [4:RIDGE] (compact labels when narrow so all 4 fit)
-    const compactTabs = rect.columns < 64
+    // Mode tabs [1:ISO] [2:CPU] [3:NET] [4:MEM] [5:RIDGE] (compact labels when narrow so all 5 fit)
+    const compactTabs = rect.columns < 70
     const modes: readonly (readonly [string, ChartMode, string])[] = [
-      ["1", "cpu", compactTabs ? "C" : "CPU"],
-      ["2", "net", compactTabs ? "N" : "NET"],
-      ["3", "mem", compactTabs ? "M" : "MEM"],
-      ["4", "ridge", compactTabs ? "R" : "RIDGE"],
+      ["1", "iso", compactTabs ? "I" : "ISO"],
+      ["2", "cpu", compactTabs ? "C" : "CPU"],
+      ["3", "net", compactTabs ? "N" : "NET"],
+      ["4", "mem", compactTabs ? "M" : "MEM"],
+      ["5", "ridge", compactTabs ? "R" : "RIDGE"],
     ]
     for (let i = 0; i < modes.length; i++) {
       const m = modes[i]
@@ -872,6 +977,11 @@ export function createViewRenderer(): ViewRenderer {
         ? { bg: palette.accentBg, fg: palette.accentFg, bold: true }
         : panelStyle(palette, { fg: palette.faint })
       tx = text(frame, tx, rect.y + 1, pill, style, rect) + 1
+    }
+
+    if (state.chartMode === "iso") {
+      drawIsoStageCallouts(frame, rect, isoLabels, state, palette)
+      return
     }
 
     if (state.chartMode === "ridge") {
@@ -1010,7 +1120,9 @@ export function createViewRenderer(): ViewRenderer {
       dieHover = { hoveredCore: -1, hoveredUsage: 0 }
       return
     }
-    dieHover = surface.drawThermalDie(
+    dieHover = drawHexSiliconDie(
+      surface,
+      overlay,
       rect,
       smoothedCores,
       frame.time / 1000,
@@ -1514,8 +1626,9 @@ export function createViewRenderer(): ViewRenderer {
           })
           const inner = inset(box, [0, 1])
           const entries: readonly (readonly [string, string])[] = [
-            ["1 / 2 / 3 / 4", "Switch main chart (CPU / Net / Mem / 3D Braille Ridge)"],
-            ["d", "Toggle right panel (Silicon Thermal Die / Braille Radar)"],
+            ["1-5", "Switch stage (ISO 3D / CPU / Net / Mem / Braille Ridge)"],
+            ["d", "Toggle right panel (Hex Silicon Die / Braille Radar)"],
+            ["v / Tab", "Show or hide Processes panel (expand visualizers)"],
             ["w / b", "Toggle ambient wall (b switches Aurora / Braille Ridge)"],
             ["Mouse hover", "Scrub main chart history & inspect Silicon Die cores"],
             ["↑ / ↓ / wheel", "Move selection in process list"],
@@ -1643,6 +1756,7 @@ export function createViewRenderer(): ViewRenderer {
     }
 
     surface.resize(frame.rect.columns, frame.rect.rows, palette.bgHex)
+    overlay.reset(frame.rect)
 
     const [headerRect, bodyOuter, footerRect] = split3(frame.rect, "rows", 1, -1, 1)
     const wideLayout = frame.rect.columns >= 122 && frame.rect.rows >= 31
@@ -1653,6 +1767,116 @@ export function createViewRenderer(): ViewRenderer {
     const smoothedCores = syncCoreTransitions(frame, state.snapshot.cpu.cores)
 
     if (!wideLayout && !mediumLayout) {
+      if (!state.showProcesses) {
+        // Pure telemetry compact view: full-height CPU curve + Vitals side-by-side
+        const [cpuCard, vitalsCard] = split2(workspace, "columns", -3, -2, 1)
+        const cpuHex = loadHex(state.snapshot.cpu.total, palette)
+        surface.card(cpuCard, palette, cpuHex)
+        drawMiniSparkCurve(cpuCard, cpuCard.x + 2, state.history.cpu, 0, 1, cpuHex, palette)
+
+        const mem = state.snapshot.memory
+        const memRatio = mem.totalBytes > 0 ? clamp(mem.usedBytes / mem.totalBytes, 0, 1) : 0
+        surface.card(vitalsCard, palette, loadHex(memRatio, palette))
+        const denom = Math.max(1, mem.totalBytes)
+        surface.segmentedBar(
+          vitalsCard.x + 2,
+          (vitalsCard.y + 2) * 2,
+          vitalsCard.columns - 4,
+          [
+            { share: mem.appBytes / denom, color: palette.memAppHex },
+            { share: mem.wiredBytes / denom, color: palette.memWiredHex },
+            { share: mem.compressedBytes / denom, color: palette.memCompressedHex },
+          ],
+          palette.raisedHex,
+        )
+        const firstDisk = state.snapshot.disks[0]
+        if (firstDisk && vitalsCard.rows >= 5) {
+          surface.hBar(
+            vitalsCard.x + 2,
+            (vitalsCard.y + 4) * 2,
+            vitalsCard.columns - 4,
+            firstDisk.ratio,
+            palette.diskHex,
+            palette.raisedHex,
+            palette.panelHex,
+          )
+        }
+        surface.flush(frame, frame.rect)
+        overlay.flush(frame, surface)
+        drawHeader(frame, headerRect, state, palette)
+        const cpuTitleEnd =
+          text(
+            frame,
+            cpuCard.x + 2,
+            cpuCard.y + 1,
+            `CPU · ${formatPercent(state.snapshot.cpu.total)}`,
+            panelStyle(palette, { fg: palette.fg, bold: true }),
+            cpuCard,
+          ) + 1
+        drawRightText(
+          frame,
+          { x: cpuCard.x, y: cpuCard.y + 1, columns: cpuCard.columns - 2, rows: 1 },
+          cpuCard.y + 1,
+          `usr ${Math.round(state.snapshot.cpu.user * 100)}% sys ${Math.round(state.snapshot.cpu.sys * 100)}%`,
+          panelStyle(palette, { fg: palette.faint }),
+          cpuTitleEnd,
+        )
+        const memTitleEnd =
+          text(
+            frame,
+            vitalsCard.x + 2,
+            vitalsCard.y + 1,
+            `MEM ${formatBytesCompact(mem.usedBytes)}/${formatBytesCompact(mem.totalBytes)}`,
+            panelStyle(palette, { fg: palette.fg, bold: true }),
+            vitalsCard,
+          ) + 1
+        drawRightText(
+          frame,
+          { x: vitalsCard.x, y: vitalsCard.y + 1, columns: vitalsCard.columns - 2, rows: 1 },
+          vitalsCard.y + 1,
+          formatPercent(memRatio, 0),
+          panelStyle(palette, { fg: loadColor(memRatio, palette), bold: true }),
+          memTitleEnd,
+        )
+        if (firstDisk && vitalsCard.rows >= 5) {
+          text(
+            frame,
+            vitalsCard.x + 2,
+            vitalsCard.y + 3,
+            truncate(`DSK ${firstDisk.label}`, Math.max(4, vitalsCard.columns - 9)),
+            panelStyle(palette, { fg: palette.muted }),
+            vitalsCard,
+          )
+          drawRightText(
+            frame,
+            { x: vitalsCard.x, y: vitalsCard.y + 3, columns: vitalsCard.columns - 2, rows: 1 },
+            vitalsCard.y + 3,
+            `${Math.round(firstDisk.ratio * 100)}%`,
+            panelStyle(palette, { fg: palette.disk }),
+          )
+        }
+        if (vitalsCard.rows >= 6) {
+          text(
+            frame,
+            vitalsCard.x + 2,
+            vitalsCard.y + 5,
+            `▼${formatRate(state.snapshot.network.rxBytesPerSec)}`,
+            panelStyle(palette, { fg: palette.netRx }),
+            vitalsCard,
+          )
+          drawRightText(
+            frame,
+            { x: vitalsCard.x, y: vitalsCard.y + 5, columns: vitalsCard.columns - 2, rows: 1 },
+            vitalsCard.y + 5,
+            `▲${formatRate(state.snapshot.network.txBytesPerSec)}`,
+            panelStyle(palette, { fg: palette.netTx }),
+          )
+        }
+        drawFooter(frame, footerRect, state, palette)
+        drawDialogs(frame, state, palette, selected, callbacks)
+        return
+      }
+
       const topH = clamp(Math.floor(workspace.rows * 0.34), 5, 7)
       const [topBand, procCard] = split2(workspace, "rows", topH, -1, 1)
       const [cpuCard, vitalsCard] = split2(topBand, "columns", -3, -2, 1)
@@ -1692,7 +1916,7 @@ export function createViewRenderer(): ViewRenderer {
       surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
 
       surface.flush(frame, frame.rect)
-      surface.flushEdges(frame)
+      overlay.flush(frame, surface)
 
       // Text & component pass
       drawHeader(frame, headerRect, state, palette)
@@ -1777,17 +2001,32 @@ export function createViewRenderer(): ViewRenderer {
     }
 
     if (mediumLayout) {
+      if (!state.showProcesses) {
+        // Full-height Chart + Die/Radar without Processes
+        const [chartCard, dieCard] = split2(workspace, "columns", -5, -3, 1)
+        drawMainChartPixels(frame, chartCard, state, smoothedCores, palette)
+        drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
+        surface.flush(frame, frame.rect)
+        overlay.flush(frame, surface)
+        drawHeader(frame, headerRect, state, palette)
+        drawMainChartText(frame, chartCard, state, palette)
+        drawDieCardText(frame, dieCard, state, smoothedCores, palette)
+        drawFooter(frame, footerRect, state, palette)
+        drawDialogs(frame, state, palette, selected, callbacks)
+        return
+      }
+
       // Medium 2-band layout (88..121 cols or 22..30 rows): Chart + Die/Radar on top, Processes below.
       const topH = clamp(Math.floor(workspace.rows * 0.46), 9, Math.max(9, workspace.rows - 9))
       const [midBand, procCard] = split2(workspace, "rows", topH, -1, 1)
       const [chartCard, dieCard] = split2(midBand, "columns", -5, -3, 1)
 
-      drawMainChartPixels(frame, chartCard, state, palette)
+      drawMainChartPixels(frame, chartCard, state, smoothedCores, palette)
       drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
       surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
 
       surface.flush(frame, frame.rect)
-      surface.flushEdges(frame)
+      overlay.flush(frame, surface)
 
       drawHeader(frame, headerRect, state, palette)
       drawMainChartText(frame, chartCard, state, palette)
@@ -1798,23 +2037,46 @@ export function createViewRenderer(): ViewRenderer {
       return
     }
 
-    // Wide 3-band layout (>= 122 cols and >= 31 rows): 4 KPI pixel cards + Chart & Die/Radar + Processes
+    // Wide layout (>= 122 cols and >= 31 rows)
     const kpiH = workspace.rows >= 33 ? 7 : 6
+
+    if (!state.showProcesses) {
+      // Full-canvas telemetry mode: 4 KPI pixel cards + giant expanded Chart & Hex Silicon Die / Radar!
+      const [kpiBand, midBand] = split2(workspace, "rows", kpiH, -1, 1)
+      const kpiRects = split4(kpiBand, "columns", -1, -1, -1, -1, 2)
+      const [chartCard, dieCard] = split2(midBand, "columns", -5, -3, 2)
+
+      const kpiValues = drawKpiRowPixels(frame, kpiRects, state, palette)
+      drawMainChartPixels(frame, chartCard, state, smoothedCores, palette)
+      drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
+
+      surface.flush(frame, frame.rect)
+      overlay.flush(frame, surface)
+
+      drawHeader(frame, headerRect, state, palette)
+      drawKpiRowText(frame, kpiRects, state, palette, kpiValues)
+      drawMainChartText(frame, chartCard, state, palette)
+      drawDieCardText(frame, dieCard, state, smoothedCores, palette)
+      drawFooter(frame, footerRect, state, palette)
+      drawDialogs(frame, state, palette, selected, callbacks)
+      return
+    }
+
     const maxMid = Math.max(9, workspace.rows - kpiH - 11)
     const midH = clamp(Math.floor((workspace.rows - kpiH - 2) * 0.45), 9, Math.min(13, maxMid))
     const [kpiBand, midBand, procCard] = split3(workspace, "rows", kpiH, midH, -1, 1)
     const kpiRects = split4(kpiBand, "columns", -1, -1, -1, -1, 2)
     const [chartCard, dieCard] = split2(midBand, "columns", -5, -3, 2)
 
-    // Pass 1: Render entire pixel framebuffer
+    // Pass 1: Render entire pixel framebuffer + 2x4 Braille overlay
     const kpiValues = drawKpiRowPixels(frame, kpiRects, state, palette)
-    drawMainChartPixels(frame, chartCard, state, palette)
+    drawMainChartPixels(frame, chartCard, state, smoothedCores, palette)
     drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
     surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
 
-    // Pass 2: Flush Bayer-dithered half-blocks + 1/8th-cell anti-aliased curve ridges
+    // Pass 2: Flush Bayer-dithered half-blocks and 2x4 Braille overlay
     surface.flush(frame, frame.rect)
-    surface.flushEdges(frame)
+    overlay.flush(frame, surface)
 
     // Pass 3: Crisp typography, tooltips, interactive Table, and overlay dialogs
     drawHeader(frame, headerRect, state, palette)
