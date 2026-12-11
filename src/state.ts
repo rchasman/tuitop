@@ -13,6 +13,7 @@ import type {
 } from "./types.ts"
 
 const MAX_HISTORY = 240
+const MAX_CORE_SLICES = 48
 const SORT_ORDER: readonly SortKey[] = ["cpu", "mem", "pid", "name", "time"]
 const MIN_INTERVAL_MS = 500
 const MAX_INTERVAL_MS = 5000
@@ -22,6 +23,17 @@ function pushRing(list: readonly number[], value: number): readonly number[] {
   const next = [...list, value]
   if (next.length > MAX_HISTORY) {
     return next.slice(next.length - MAX_HISTORY)
+  }
+  return next
+}
+
+function pushCoreSlice(
+  list: readonly (readonly number[])[],
+  slice: readonly number[],
+): readonly (readonly number[])[] {
+  const next = [...list, slice]
+  if (next.length > MAX_CORE_SLICES) {
+    return next.slice(next.length - MAX_CORE_SLICES)
   }
   return next
 }
@@ -47,6 +59,7 @@ export function createInitialState(
 ): AppState {
   const mem = memRatios(snapshot)
 
+  const coreSlice = snapshot.cpu.cores.map((c) => c.usage)
   const history: HistoryBuffers = {
     cpu: [snapshot.cpu.total],
     cpuUser: [snapshot.cpu.user],
@@ -55,6 +68,7 @@ export function createInitialState(
     memApp: [mem.app],
     netRx: [snapshot.network.rxBytesPerSec],
     netTx: [snapshot.network.txBytesPerSec],
+    coreSlices: [coreSlice],
     timestamps: [snapshot.timestamp],
   }
 
@@ -64,7 +78,9 @@ export function createInitialState(
     sortKey: "cpu",
     sortDir: "desc",
     chartMode: "cpu",
+    rightPanelMode: "die",
     wallMode: false,
+    wallStyle: "aurora",
     filter: "",
     filterActive: false,
     groupByApp: false,
@@ -219,6 +235,10 @@ export function applySnapshot(state: AppState, snapshot: SystemSnapshot): AppSta
       memApp: pushRing(state.history.memApp, mem.app),
       netRx: pushRing(state.history.netRx, snapshot.network.rxBytesPerSec),
       netTx: pushRing(state.history.netTx, snapshot.network.txBytesPerSec),
+      coreSlices: pushCoreSlice(
+        state.history.coreSlices,
+        snapshot.cpu.cores.map((c) => c.usage),
+      ),
       timestamps: pushRing(state.history.timestamps, snapshot.timestamp),
     },
     sampleCount: state.sampleCount + 1,
@@ -271,6 +291,9 @@ function chartModeTitle(mode: ChartMode): string {
   if (mode === "mem") {
     return "Memory Pressure"
   }
+  if (mode === "ridge") {
+    return "3D Braille Ridgeline"
+  }
   return "CPU Telemetry"
 }
 
@@ -283,12 +306,32 @@ export function setChartMode(state: AppState, mode: ChartMode): AppState {
   }
 }
 
+export function toggleRightPanelMode(state: AppState): AppState {
+  const nextMode = state.rightPanelMode === "die" ? "radar" : "die"
+  return {
+    ...state,
+    rightPanelMode: nextMode,
+    statusMessage: nextMode === "radar" ? "Panel: Braille Polar Radar" : "Panel: Silicon Thermal Die",
+    statusKind: "info",
+  }
+}
+
 export function toggleWallMode(state: AppState): AppState {
   return {
     ...state,
     wallMode: !state.wallMode,
     modal: "none",
     filterActive: false,
+  }
+}
+
+export function toggleWallStyle(state: AppState): AppState {
+  const nextStyle = state.wallStyle === "aurora" ? "ridge" : "aurora"
+  return {
+    ...state,
+    wallStyle: nextStyle,
+    statusMessage: nextStyle === "ridge" ? "Wall: 3D Braille Ridgeline" : "Wall: Aurora Shader",
+    statusKind: "info",
   }
 }
 

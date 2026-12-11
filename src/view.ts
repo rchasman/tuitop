@@ -23,6 +23,7 @@ import {
   widthOf,
   wrap,
 } from "tui"
+import { createBrailleRenderer } from "./braille.ts"
 import {
   clamp,
   formatBytes,
@@ -191,13 +192,17 @@ function chartModeLabel(mode: ChartMode): string {
   if (mode === "mem") {
     return "Memory Pressure"
   }
+  if (mode === "ridge") {
+    return "CPU Ridgeline"
+  }
   return "CPU Telemetry"
 }
 
 function footerHints(state: AppState): readonly (readonly [string, string])[] {
   if (state.wallMode) {
     return [
-      ["w / Esc", "exit shader wall"],
+      ["b", "shader/braille"],
+      ["w / Esc", "exit wall"],
       ["t", "theme"],
       ["spc", "pause"],
       ["q", "quit"],
@@ -210,7 +215,8 @@ function footerHints(state: AppState): readonly (readonly [string, string])[] {
     ]
   }
   return [
-    ["1/2/3", "chart"],
+    ["1-4", "chart"],
+    ["d", "die/radar"],
     ["w", "wall"],
     ["/", "filter"],
     ["s", "sort"],
@@ -230,6 +236,9 @@ function chartAccentHex(mode: ChartMode, palette: Palette): number {
   }
   if (mode === "mem") {
     return palette.memAppHex
+  }
+  if (mode === "ridge") {
+    return palette.cyanHex
   }
   return palette.accentHex
 }
@@ -326,6 +335,7 @@ export interface ViewRenderer {
 
 export function createViewRenderer(): ViewRenderer {
   const surface: PixelSurface = createPixelSurface()
+  const braille = createBrailleRenderer()
   const curveHeights = new Float32Array(1024)
 
   // Smooth spring/easing transitions for hero KPIs and per-core thermal tiles.
@@ -679,6 +689,12 @@ export function createViewRenderer(): ViewRenderer {
     const accentHex = chartAccentHex(mode, palette)
     surface.card(rect, palette, accentHex)
 
+    if (mode === "ridge") {
+      plot.width = 0
+      plot.hoverAt = -1
+      return
+    }
+
     plot.left = rect.x + 7
     plot.width = rect.columns - 9
     plot.top = (rect.y + 3) * 2
@@ -816,15 +832,16 @@ export function createViewRenderer(): ViewRenderer {
     let tx = rect.x + 2
     tx = text(frame, tx, rect.y + 1, chartModeLabel(state.chartMode), bold, rect) + 2
 
-    // Mode tabs [1] CPU  [2] NET  [3] MEM
+    // Mode tabs [1:CPU] [2:NET] [3:MEM] [4:RIDGE]
     const modes: readonly (readonly [string, ChartMode, string])[] = [
       ["1", "cpu", "CPU"],
       ["2", "net", "NET"],
       ["3", "mem", "MEM"],
+      ["4", "ridge", "RIDGE"],
     ]
     for (let i = 0; i < modes.length; i++) {
       const m = modes[i]
-      if (!m || tx + 8 > rect.x + rect.columns - 20) {
+      if (!m || tx + 8 > rect.x + rect.columns - 12) {
         continue
       }
       const active = state.chartMode === m[1]
@@ -832,6 +849,33 @@ export function createViewRenderer(): ViewRenderer {
         ? { bg: palette.accentBg, fg: palette.accentFg, bold: true }
         : panelStyle(palette, { fg: palette.faint })
       tx = text(frame, tx, rect.y + 1, ` ${m[0]}:${m[2]} `, style, rect) + 1
+    }
+
+    if (state.chartMode === "ridge") {
+      const stageRect: Rect = {
+        x: rect.x + 2,
+        y: rect.y + 2,
+        columns: Math.max(0, rect.columns - 4),
+        rows: Math.max(0, rect.rows - 4),
+      }
+      braille.drawRidgeline(
+        frame,
+        stageRect,
+        state.history.coreSlices,
+        frame.time / 1000,
+        palette.panelHex,
+        palette,
+        20,
+      )
+      text(frame, rect.x + 2, rect.y + rect.rows - 2, "C00", faint)
+      drawRightText(
+        frame,
+        { x: rect.x + 2, y: rect.y + rect.rows - 2, columns: rect.columns - 4, rows: 1 },
+        rect.y + rect.rows - 2,
+        `C${String(Math.max(0, state.snapshot.cpu.coreCount - 1)).padStart(2, "0")} · 3D braille horizon`,
+        faint,
+      )
+      return
     }
 
     // Legend on top right
@@ -929,11 +973,20 @@ export function createViewRenderer(): ViewRenderer {
   function drawDieCardPixels(
     frame: Frame,
     rect: Rect,
+    state: AppState,
     smoothedCores: readonly number[],
     palette: Palette,
   ): void {
     const peak = smoothedCores.reduce((m, v) => (v > m ? v : m), 0)
-    surface.card(rect, palette, thermalCoreHex(peak, palette))
+    surface.card(
+      rect,
+      palette,
+      state.rightPanelMode === "radar" ? palette.cyanHex : thermalCoreHex(peak, palette),
+    )
+    if (state.rightPanelMode === "radar") {
+      dieHover = { hoveredCore: -1, hoveredUsage: 0 }
+      return
+    }
     dieHover = surface.drawThermalDie(
       rect,
       smoothedCores,
@@ -966,6 +1019,46 @@ export function createViewRenderer(): ViewRenderer {
   ): void {
     const bold = panelStyle(palette, { fg: palette.fg, bold: true })
     const faint = panelStyle(palette, { fg: palette.faint })
+
+    if (state.rightPanelMode === "radar") {
+      text(frame, rect.x + 2, rect.y + 1, "Polar Radar", bold, rect)
+      drawRightText(
+        frame,
+        { x: rect.x, y: rect.y + 1, columns: rect.columns - 2, rows: 1 },
+        rect.y + 1,
+        "d: die",
+        faint,
+      )
+      const snap = state.snapshot
+      const memRatio = snap.memory.totalBytes > 0 ? clamp(snap.memory.usedBytes / snap.memory.totalBytes, 0, 1) : 0
+      const diskRatio = snap.disks[0]?.ratio ?? 0
+      const loadRatio = clamp(snap.cpu.load1 / Math.max(1, snap.cpu.coreCount), 0, 1)
+      const rxRatio = clamp(Math.log10(1 + snap.network.rxBytesPerSec / 4096) / 4.5, 0, 1)
+      const txRatio = clamp(Math.log10(1 + snap.network.txBytesPerSec / 4096) / 4.5, 0, 1)
+      const radarRect: Rect = {
+        x: rect.x + 2,
+        y: rect.y + 2,
+        columns: Math.max(0, rect.columns - 4),
+        rows: Math.max(0, rect.rows - 3),
+      }
+      braille.drawPolarRadar(
+        frame,
+        radarRect,
+        [
+          { label: "CPU", value: snap.cpu.total },
+          { label: "MEM", value: memRatio },
+          { label: "RX", value: rxRatio },
+          { label: "TX", value: txRatio },
+          { label: "DSK", value: diskRatio },
+          { label: "LD", value: loadRatio },
+        ],
+        frame.time / 1000,
+        palette.panelHex,
+        palette,
+      )
+      return
+    }
+
     text(frame, rect.x + 2, rect.y + 1, "Silicon Die", bold, rect)
 
     if (dieHover.hoveredCore >= 0) {
@@ -1398,18 +1491,16 @@ export function createViewRenderer(): ViewRenderer {
           })
           const inner = inset(box, [0, 1])
           const entries: readonly (readonly [string, string])[] = [
-            ["1 / 2 / 3", "Switch main chart (CPU / Network / Memory)"],
-            ["w", "Toggle ambient live telemetry shader wall"],
+            ["1 / 2 / 3 / 4", "Switch main chart (CPU / Net / Mem / 3D Braille Ridge)"],
+            ["d", "Toggle right panel (Silicon Thermal Die / Braille Radar)"],
+            ["w / b", "Toggle ambient wall (b switches Aurora / Braille Ridge)"],
             ["Mouse hover", "Scrub main chart history & inspect Silicon Die cores"],
             ["↑ / ↓ / wheel", "Move selection in process list"],
             ["/", "Filter processes by name, app, user, or PID"],
             ["s / c / m / p / n", "Cycle or pick sort column (CPU, MEM, PID, NAME)"],
-            ["r", "Reverse sort order"],
-            ["g", "Toggle grouping processes by application"],
-            ["Enter", "Inspect selected process details (c copies command)"],
-            ["k", "Send signal (SIGTERM / SIGKILL / SIGINT) with confirm"],
-            ["Space", "Pause or resume live sampling"],
-            ["+ / -", "Adjust sampling interval (0.5s to 5.0s)"],
+            ["r / g", "Reverse sort order / group processes by application"],
+            ["Enter / k", "Inspect process details (c copies) / send signal"],
+            ["Space / + / -", "Pause sampling / adjust interval (0.5s to 5.0s)"],
             ["t", "Cycle theme (Obsidian, Tokyo Night, Nord, Daylight)"],
             ["? / Esc / q", "Toggle help, close dialog, or quit"],
           ]
@@ -1434,6 +1525,25 @@ export function createViewRenderer(): ViewRenderer {
 
     const [headerRect, stageRect, footerRect] = split3(frame.rect, "rows", 1, -1, 1)
     surface.resize(frame.rect.columns, frame.rect.rows, palette.bgHex)
+
+    if (state.wallStyle === "ridge") {
+      surface.flush(frame, frame.rect)
+      braille.drawRidgeline(
+        frame,
+        inset(stageRect, [1, 2]),
+        state.history.coreSlices,
+        frame.time / 1000,
+        palette.bgHex,
+        palette,
+        34,
+      )
+      drawHeader(frame, headerRect, state, palette)
+      drawFooter(frame, footerRect, state, palette)
+      const banner = `CPU ${(snap.cpu.total * 100).toFixed(1)}%  ·  MEM ${formatBytesCompact(snap.memory.usedBytes)}/${formatBytesCompact(snap.memory.totalBytes)}  ·  NET ▼ ${formatRate(snap.network.rxBytesPerSec)} ▲ ${formatRate(snap.network.txBytesPerSec)}`
+      text(frame, 2, stageRect.y, truncate(banner, stageRect.columns - 4), bgStyle(palette, { fg: palette.accent, bold: true }))
+      return
+    }
+
     surface.drawTelemetryWall(stageRect, snap.cpu.total, memRatio, netNorm, frame.time / 1000, palette)
 
     // Floating center HUD card over the reactive shader wall.
@@ -1609,7 +1719,7 @@ export function createViewRenderer(): ViewRenderer {
     // Pass 1: Render entire pixel framebuffer
     const kpiValues = drawKpiRowPixels(frame, kpiRects, state, palette)
     drawMainChartPixels(frame, chartCard, state, palette)
-    drawDieCardPixels(frame, dieCard, smoothedCores, palette)
+    drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
     surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
 
     // Pass 2: Flush Bayer-dithered half-blocks + 1/8th-cell anti-aliased curve ridges

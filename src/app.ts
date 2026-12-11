@@ -14,8 +14,10 @@ import {
   setSort,
   setStatus,
   toggleGroupByApp,
+  toggleRightPanelMode,
   toggleSortDir,
   toggleWallMode,
+  toggleWallStyle,
 } from "./state.ts"
 import { findPaletteIndex, getPalette } from "./themes.ts"
 import type { AppState, SignalChoice, SystemSnapshot } from "./types.ts"
@@ -191,6 +193,10 @@ export function createController(
         update(toggleWallMode(state))
         return true
       }
+      if (key.name === "char" && key.text === "b") {
+        update(toggleWallStyle(state))
+        return true
+      }
       if (key.name === "char" && (key.text === "q" || key.text === "Q")) {
         onQuit()
         return true
@@ -242,6 +248,14 @@ export function createController(
     }
     if (ch === "3") {
       update(setChartMode(state, "mem"))
+      return true
+    }
+    if (ch === "4") {
+      update(setChartMode(state, "ridge"))
+      return true
+    }
+    if (ch === "d") {
+      update(toggleRightPanelMode(state))
       return true
     }
     if (ch === "w") {
