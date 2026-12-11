@@ -30,8 +30,9 @@ describe("tuitop UI integration", () => {
     assert.match(text, /Memory/)
     assert.match(text, /Network/)
     assert.match(text, /Storage/)
-    assert.match(text, /CPU Telemetry/)
-    assert.match(text, /Silicon Die/)
+    assert.match(text, /1 CPU/)
+    assert.match(text, /Silicon/)
+    assert.match(text, /Radar/)
     assert.match(text, /[\u2801-\u28ff]/)
     assert.doesNotMatch(text, /Processes ·/)
 
@@ -49,40 +50,38 @@ describe("tuitop UI integration", () => {
     const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
 
     app.press("2")
-    assert.match(app.screen().join("\n"), /Network I\/O/)
+    assert.match(app.screen().join("\n"), /● RX/)
 
     app.press("3")
-    assert.match(app.screen().join("\n"), /Memory Pressure/)
+    assert.match(app.screen().join("\n"), /● Used/)
 
     app.press("4")
     const ridgeScreen = app.screen().join("\n")
-    assert.match(ridgeScreen, /CPU Ridgeline/)
     assert.match(ridgeScreen, /3D braille horizon/)
     assert.match(ridgeScreen, /[\u2801-\u28ff]/)
 
     app.press("5")
     app.advance(200)
     const audioScreen = app.screen().join("\n")
-    assert.match(audioScreen, /Live Audio/)
     assert.match(audioScreen, /SYNTH DEMO/)
     assert.match(audioScreen, /dB/)
     assert.match(audioScreen, /[\u2801-\u28ff]/)
 
     app.press("6")
     const isoScreen = app.screen().join("\n")
-    assert.match(isoScreen, /System Topology/)
     assert.match(isoScreen, /◆ CPU/)
     assert.match(isoScreen, /⟐ MEM/)
     assert.match(isoScreen, /⊞ DISK/)
 
     app.press("d")
-    assert.match(app.screen().join("\n"), /Polar Radar/)
+    assert.equal(ctrl.getState().rightPanelMode, "radar")
+    assert.match(app.screen().join("\n"), /DSK/)
 
     app.press("d")
-    assert.match(app.screen().join("\n"), /Silicon Die/)
+    assert.equal(ctrl.getState().rightPanelMode, "die")
 
     app.press("1")
-    assert.match(app.screen().join("\n"), /CPU Telemetry/)
+    assert.match(app.screen().join("\n"), /● Total/)
 
     app.press("w")
     assert.match(app.screen().join("\n"), /Ambient Telemetry Shader/)
@@ -100,7 +99,7 @@ describe("tuitop UI integration", () => {
 
     app.press("escape")
     assert.equal(ctrl.getState().wallMode, false)
-    assert.match(app.screen().join("\n"), /Silicon Die/)
+    assert.match(app.screen().join("\n"), /Silicon/)
     ctrl.stop()
   })
 
@@ -120,13 +119,13 @@ describe("tuitop UI integration", () => {
     const ctrl = createController(buildDemoState(16, true), () => {})
     const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
     assert.match(app.screen().join("\n"), /Storage/)
-    assert.match(app.screen().join("\n"), /Silicon Die/)
+    assert.match(app.screen().join("\n"), /Silicon/)
     assert.match(app.screen().join("\n"), /Processes · 11/)
 
     app.resize(96, 24)
     const medium = app.screen().join("\n")
-    assert.match(medium, /CPU Telemetry/)
-    assert.match(medium, /Silicon Die/)
+    assert.match(medium, /1 CPU/)
+    assert.match(medium, /Silicon/)
     assert.match(medium, /Processes · 11/)
     assert.match(medium, /scriptc/)
 
@@ -229,7 +228,7 @@ describe("tuitop UI integration", () => {
     assert.equal(ctrl.getState().modal, "none")
 
     app.press("t")
-    assert.match(app.screen().join("\n"), /\[Tokyo Night\]/)
+    assert.match(app.screen().join("\n"), /Theme: Tokyo Night/)
 
     app.press("g")
     assert.match(app.screen().join("\n"), /10 apps/)
