@@ -1,0 +1,41 @@
+{
+  "name": "tuitop",
+  "version": "0.1.0",
+  "description": "A btop-style native terminal system monitor built with Vercel Labs tui and scriptc",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/rchasman/tuitop.git"
+  },
+  "keywords": [
+    "btop",
+    "htop",
+    "monitor",
+    "system-monitor",
+    "terminal",
+    "tui",
+    "scriptc",
+    "typescript"
+  ],
+  "scripts": {
+    "dev": "node src/app.ts",
+    "demo": "node src/app.ts --demo",
+    "test": "node --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "mkdir -p bin && scriptc build src/app.ts --strip -o bin/tuitop",
+    "install:local": "npm run build && mkdir -p ~/.local/bin && cp bin/tuitop ~/.local/bin/tuitop",
+    "check": "npm run typecheck && npm test && npm run build"
+  },
+  "dependencies": {
+    "tui": "^0.4.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "scriptc": "^0.5.2",
+    "typescript": "^7.0.2"
+  },
+  "allowScripts": {
+    "scriptc@0.5.2": true
+  }
+}
