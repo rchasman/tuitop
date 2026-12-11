@@ -35,7 +35,7 @@ describe("tuitop UI integration", () => {
     assert.match(text, /scriptc/)
   })
 
-  it("switches main telemetry chart modes (1 CPU, 2 NET, 3 MEM) and shader wall (w)", () => {
+  it("switches main telemetry chart modes (1-4), right panel (d), and shader/braille wall (w/b)", () => {
     const ctrl = createController(buildDemoState(), () => {})
     const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
 
@@ -45,6 +45,20 @@ describe("tuitop UI integration", () => {
     app.press("3")
     assert.match(app.screen().join("\n"), /Memory Pressure/)
 
+    app.press("4")
+    const ridgeScreen = app.screen().join("\n")
+    assert.match(ridgeScreen, /CPU Ridgeline/)
+    assert.match(ridgeScreen, /3D braille horizon/)
+    assert.match(ridgeScreen, /[\u2801-\u28ff]/)
+
+    app.press("d")
+    const radarScreen = app.screen().join("\n")
+    assert.match(radarScreen, /Polar Radar/)
+    assert.match(radarScreen, /CPU/)
+
+    app.press("d")
+    assert.match(app.screen().join("\n"), /Silicon Die/)
+
     app.press("1")
     assert.match(app.screen().join("\n"), /CPU Telemetry/)
 
@@ -52,6 +66,11 @@ describe("tuitop UI integration", () => {
     const wall = app.screen().join("\n")
     assert.match(wall, /Ambient Telemetry Shader/)
     assert.match(wall, /CPU LOAD/)
+
+    app.press("b")
+    const brailleWall = app.screen().join("\n")
+    assert.match(brailleWall, /[\u2801-\u28ff]/)
+    assert.match(brailleWall, /NET ▼/)
 
     app.press("escape")
     assert.equal(ctrl.getState().wallMode, false)
