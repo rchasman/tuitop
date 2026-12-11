@@ -5,11 +5,12 @@ import { createController, parseCliArgs } from "../src/app.ts"
 import { createDemoSnapshot } from "../src/collector.ts"
 import { applySnapshot, createInitialState } from "../src/state.ts"
 
-function buildDemoState(steps = 16) {
+function buildDemoState(steps = 16, showProcesses = false) {
   let state = createInitialState(createDemoSnapshot(0), {
     intervalMs: 1000,
     themeIndex: 0,
     demoMode: true,
+    showProcesses,
   })
   for (let i = 1; i <= steps; i++) {
     state = applySnapshot(state, createDemoSnapshot(i))
@@ -18,7 +19,7 @@ function buildDemoState(steps = 16) {
 }
 
 describe("tuitop UI integration", () => {
-  it("renders pixel KPI cards, spline chart, silicon die, and processes at 136x38", () => {
+  it("renders default full-canvas 3D Isometric System Stage and Hex Silicon Die at 136x38", () => {
     const ctrl = createController(buildDemoState(), () => {})
     const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
     const text = app.screen().join("\n")
@@ -28,24 +29,37 @@ describe("tuitop UI integration", () => {
     assert.match(text, /Memory/)
     assert.match(text, /Network/)
     assert.match(text, /Storage/)
-    assert.match(text, /CPU Telemetry/)
+    assert.match(text, /System Topology/)
+    assert.match(text, /◆ CPU/)
+    assert.match(text, /⟐ MEM/)
+    assert.match(text, /⊞ DISK/)
     assert.match(text, /Silicon Die/)
-    assert.match(text, /Processes · 11/)
-    assert.match(text, /Macintosh HD/)
-    assert.match(text, /scriptc/)
+    assert.match(text, /[\u2801-\u28ff]/)
+    assert.doesNotMatch(text, /Processes ·/)
+
+    // Pressing v toggles the Processes table open and closed.
+    app.press("v")
+    assert.match(app.screen().join("\n"), /Processes · 11/)
+    assert.match(app.screen().join("\n"), /scriptc/)
+
+    app.press("v")
+    assert.doesNotMatch(app.screen().join("\n"), /Processes ·/)
   })
 
-  it("switches main telemetry chart modes (1-4), right panel (d), and shader/braille wall (w/b)", () => {
+  it("switches stage modes (1-5), right panel (d), and shader/braille wall (w/b)", () => {
     const ctrl = createController(buildDemoState(), () => {})
     const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
 
     app.press("2")
-    assert.match(app.screen().join("\n"), /Network I\/O/)
+    assert.match(app.screen().join("\n"), /CPU Telemetry/)
 
     app.press("3")
-    assert.match(app.screen().join("\n"), /Memory Pressure/)
+    assert.match(app.screen().join("\n"), /Network I\/O/)
 
     app.press("4")
+    assert.match(app.screen().join("\n"), /Memory Pressure/)
+
+    app.press("5")
     const ridgeScreen = app.screen().join("\n")
     assert.match(ridgeScreen, /CPU Ridgeline/)
     assert.match(ridgeScreen, /3D braille horizon/)
@@ -54,13 +68,12 @@ describe("tuitop UI integration", () => {
     app.press("d")
     const radarScreen = app.screen().join("\n")
     assert.match(radarScreen, /Polar Radar/)
-    assert.match(radarScreen, /CPU/)
 
     app.press("d")
     assert.match(app.screen().join("\n"), /Silicon Die/)
 
     app.press("1")
-    assert.match(app.screen().join("\n"), /CPU Telemetry/)
+    assert.match(app.screen().join("\n"), /System Topology/)
 
     app.press("w")
     const wall = app.screen().join("\n")
@@ -78,7 +91,7 @@ describe("tuitop UI integration", () => {
   })
 
   it("adapts cleanly across wide, medium (96x24), compact (80x24), and tiny viewports", () => {
-    const ctrl = createController(buildDemoState(), () => {})
+    const ctrl = createController(buildDemoState(16, true), () => {})
     const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
     assert.match(app.screen().join("\n"), /Storage/)
     assert.match(app.screen().join("\n"), /Silicon Die/)
@@ -86,7 +99,7 @@ describe("tuitop UI integration", () => {
 
     app.resize(96, 24)
     const medium = app.screen().join("\n")
-    assert.match(medium, /CPU Telemetry/)
+    assert.match(medium, /System Topology/)
     assert.match(medium, /Silicon Die/)
     assert.match(medium, /Processes · 11/)
     assert.match(medium, /scriptc/)
@@ -118,8 +131,6 @@ describe("tuitop UI integration", () => {
     app.advance(33)
     const afterCell = app.cell(20, 10)
 
-    // With continuous phase integration + 1100ms smoothing, one 33ms frame after a CPU jump must
-    // shift pixel RGB smoothly rather than teleporting across the palette.
     const parse = (c: unknown): readonly [number, number, number] => {
       if (typeof c === "string" && c.startsWith("#") && c.length === 7) {
         const n = Number.parseInt(c.slice(1), 16)
@@ -133,7 +144,7 @@ describe("tuitop UI integration", () => {
     assert.ok(maxChannelDelta < 35, `expected smooth frame delta < 35, got ${maxChannelDelta}`)
   })
 
-  it("filters processes interactively with / and clears with Escape", () => {
+  it("filters processes interactively with / (auto-opening Processes) and clears with Escape", () => {
     const ctrl = createController(buildDemoState(), () => {})
     const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
 
@@ -152,7 +163,7 @@ describe("tuitop UI integration", () => {
   })
 
   it("opens detail dialog, copies command, and simulates signal confirmation", () => {
-    const ctrl = createController(buildDemoState(), () => {})
+    const ctrl = createController(buildDemoState(16, true), () => {})
     const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
 
     app.press("enter")
@@ -177,7 +188,7 @@ describe("tuitop UI integration", () => {
 
   it("supports help modal, theme switch, grouping, pause, and quit", () => {
     let quitCalled = false
-    const ctrl = createController(buildDemoState(), () => {
+    const ctrl = createController(buildDemoState(16, true), () => {
       quitCalled = true
     })
     const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
@@ -201,9 +212,10 @@ describe("tuitop UI integration", () => {
   })
 
   it("parses CLI flags cleanly", () => {
-    const parsed = parseCliArgs(["--demo", "--json", "--interval", "2.5", "--theme", "nord"])
+    const parsed = parseCliArgs(["--demo", "--json", "--procs", "--interval", "2.5", "--theme", "nord"])
     assert.equal(parsed.demo, true)
     assert.equal(parsed.json, true)
+    assert.equal(parsed.showProcesses, true)
     assert.equal(parsed.intervalMs, 2500)
     assert.equal(parsed.themeIndex, 2)
   })
