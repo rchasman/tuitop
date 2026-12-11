@@ -405,18 +405,18 @@ export function mixHex(from: number, to: number, share: number): number {
   )
 }
 
-/** Smooth 4-stop thermal color ramp for silicon die cores (cool indigo -> cyan -> emerald -> amber -> plasma red). */
+/** Smooth 4-stop thermal color ramp for silicon die cores (calm slate -> cyan -> emerald -> amber -> coral). */
 export function thermalCoreHex(ratio: number, palette: Palette): number {
   const r = Math.max(0, Math.min(1, ratio))
-  const idleBase = palette.isLight ? 0xcbd5e1 : mixHex(palette.panelHex, palette.accentHex, 0.22)
-  if (r < 0.28) {
-    return mixHex(idleBase, palette.cyanHex, r / 0.28)
+  const idleBase = palette.isLight ? 0xdbe3ee : mixHex(palette.panelHex, palette.accentHex, 0.12)
+  if (r < 0.25) {
+    return mixHex(idleBase, palette.cyanHex, (r / 0.25) * 0.65)
   }
-  if (r < 0.58) {
-    return mixHex(palette.cyanHex, palette.lowHex, (r - 0.28) / 0.3)
+  if (r < 0.55) {
+    return mixHex(mixHex(idleBase, palette.cyanHex, 0.65), palette.lowHex, (r - 0.25) / 0.3)
   }
-  if (r < 0.82) {
-    return mixHex(palette.lowHex, palette.midHex, (r - 0.58) / 0.24)
+  if (r < 0.8) {
+    return mixHex(palette.lowHex, palette.midHex, (r - 0.55) / 0.25)
   }
-  return mixHex(palette.midHex, palette.highHex, (r - 0.82) / 0.18)
+  return mixHex(palette.midHex, palette.highHex, (r - 0.8) / 0.2)
 }

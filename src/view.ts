@@ -204,66 +204,51 @@ function statusColor(kind: AppState["statusKind"], palette: Palette): Color {
   return palette.accent
 }
 
-function chartModeLabel(mode: ChartMode): string {
-  if (mode === "iso") {
-    return "System Topology"
-  }
-  if (mode === "audio") {
-    return "Live Audio"
-  }
-  if (mode === "net") {
-    return "Network I/O"
-  }
-  if (mode === "mem") {
-    return "Memory Pressure"
-  }
-  if (mode === "ridge") {
-    return "CPU Ridgeline"
-  }
-  return "CPU Telemetry"
-}
-
 function footerHints(state: AppState): readonly (readonly [string, string])[] {
   if (state.wallMode) {
-    return [
-      ["b", "aurora/ridge/audio"],
-      ["a", "audio src"],
-      ["w / Esc", "exit wall"],
-      ["t", "theme"],
-      ["q", "quit"],
-    ]
+    return state.wallStyle === "audio"
+      ? [
+          ["b", "mode"],
+          ["a", "source"],
+          ["w/Esc", "back"],
+          ["t", "theme"],
+          ["q", "quit"],
+        ]
+      : [
+          ["b", "mode"],
+          ["w/Esc", "back"],
+          ["t", "theme"],
+          ["q", "quit"],
+        ]
   }
   if (state.filterActive) {
     return [
-      ["Enter", "apply filter"],
-      ["Esc", "clear/exit"],
+      ["Enter", "apply"],
+      ["Esc", "clear"],
     ]
   }
   if (!state.showProcesses) {
-    return [
-      ["1-6", "view"],
-      ["d", "hex/radar"],
+    const base: (readonly [string, string])[] = [
+      ["1-6", "stage"],
+      ["d", "die/radar"],
       ["v", "procs"],
       ["w", "wall"],
-      ["a", "audio src"],
-      ["spc", "pause"],
-      ["t", "theme"],
-      ["?", "help"],
-      ["q", "quit"],
     ]
+    if (state.chartMode === "audio") {
+      base.push(["a", "source"])
+    }
+    base.push(["t", "theme"], ["?", "keys"], ["q", "quit"])
+    return base
   }
   return [
-    ["1-6", "view"],
-    ["d", "hex/radar"],
-    ["v", "hide procs"],
-    ["w", "wall"],
+    ["1-6", "stage"],
+    ["v", "hide"],
     ["/", "filter"],
     ["s", "sort"],
     ["g", "group"],
     ["↵", "info"],
     ["k", "signal"],
-    ["t", "theme"],
-    ["?", "help"],
+    ["?", "keys"],
     ["q", "quit"],
   ]
 }
@@ -456,31 +441,25 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
 
   function drawHeader(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
     const snap = state.snapshot
-    const pulse = 0.5 + 0.5 * Math.sin(frame.time / 450)
-    const dotColor = state.paused ? palette.mid : pulse > 0.3 ? palette.low : palette.accent
+    const pulse = 0.5 + 0.5 * Math.sin(frame.time / 520)
+    const dotColor = state.paused ? palette.mid : pulse > 0.25 ? palette.low : palette.accent
 
     let x = rect.x + 2
     x = text(frame, x, rect.y, "● ", bgStyle(palette, { fg: dotColor, bold: true }))
     x = text(frame, x, rect.y, "tuitop", bgStyle(palette, { fg: palette.fg, bold: true })) + 2
-    x = text(frame, x, rect.y, snap.hostname, bgStyle(palette, { fg: palette.accent, bold: true })) + 1
+    x = text(frame, x, rect.y, snap.hostname, bgStyle(palette, { fg: palette.muted, bold: true })) + 2
 
-    const meta = `${snap.platform}/${snap.arch} · ${snap.cpu.model} (${snap.cpu.coreCount}c)`
+    const meta = `${snap.cpu.model} · ${snap.cpu.coreCount}c`
     const badge = headerStatusBadge(state, palette)
-    const rightMeta = `up ${formatUptime(snap.uptimeSeconds)}  load ${snap.cpu.load1.toFixed(2)} ${snap.cpu.load5.toFixed(2)} ${snap.cpu.load15.toFixed(2)}  `
-    const themeTag = ` [${palette.name}]`
+    const rightMeta = `up ${formatUptime(snap.uptimeSeconds)}  `
 
-    const rightW = widthOf(rightMeta) + widthOf(badge.label) + widthOf(themeTag) + 2
+    const rightW = widthOf(rightMeta) + widthOf(badge.label) + 2
     const availMeta = rect.x + rect.columns - x - rightW - 2
-    if (availMeta > 10) {
-      text(frame, x, rect.y, truncate(meta, availMeta), bgStyle(palette, { fg: palette.muted }))
+    if (availMeta > 8) {
+      text(frame, x, rect.y, truncate(meta, availMeta), bgStyle(palette, { fg: palette.faint }))
     }
 
     let rx = rect.x + rect.columns - 2
-    const themeW = widthOf(themeTag)
-    if (rx - themeW > x) {
-      rx -= themeW
-      text(frame, rx, rect.y, themeTag, bgStyle(palette, { fg: palette.faint }))
-    }
     const badgeW = widthOf(badge.label)
     if (rx - badgeW > x) {
       rx -= badgeW
@@ -489,7 +468,7 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
     const metaW = widthOf(rightMeta)
     if (rx - metaW > x) {
       rx -= metaW
-      text(frame, rx, rect.y, rightMeta, bgStyle(palette, { fg: palette.muted }))
+      text(frame, rx, rect.y, rightMeta, bgStyle(palette, { fg: palette.faint }))
     }
   }
 
@@ -613,22 +592,32 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
     loadShown.to(snap.cpu.load1)
     const loadVal = loadShown.update(frame)
 
+    // All 4 KPI cards share one disciplined baseline: top label, 3x5 hero numeral at (y+2)*2,
+    // optional mini visual on wide cards, and a uniform 1-pixel luminous bottom accent rail.
+    const railY = (r: Rect) => (r.y + r.rows - 1) * 2
+    const digitY = (r: Rect) => (r.y + 2) * 2
+
     // 1. CPU KPI Card
     surface.card(cpuCard, palette, cpuColorHex)
     const cpuStr = `${cpuVal.toFixed(1)}%`
-    const cpuDigitsW = surface.digits(cpuCard.x + 2, (cpuCard.y + 2) * 2 + 1, cpuStr, palette.whiteHex)
-    drawMiniSparkCurve(cpuCard, cpuCard.x + 4 + cpuDigitsW, state.history.cpu, 0, 1, cpuColorHex, palette)
+    const cpuDigitsW = surface.digits(cpuCard.x + 2, digitY(cpuCard), cpuStr, palette.whiteHex)
+    if (cpuCard.columns >= 30) {
+      drawMiniSparkCurve(cpuCard, cpuCard.x + 4 + cpuDigitsW, state.history.cpu, 0, 1, cpuColorHex, palette)
+    }
+    surface.hBar(cpuCard.x + 2, railY(cpuCard), cpuCard.columns - 4, snap.cpu.total, cpuColorHex, palette.raisedHex, palette.panelHex)
 
     // 2. Memory KPI Card
     const memColorHex = loadHex(memRatio, palette)
     surface.card(memCard, palette, memColorHex)
     const memStr = `${memUsedGiB.toFixed(1)}G`
-    const memDigitsW = surface.digits(memCard.x + 2, (memCard.y + 2) * 2, memStr, palette.whiteHex)
-    drawMiniSparkCurve(memCard, memCard.x + 4 + memDigitsW, state.history.mem, 0, 1, memColorHex, palette)
+    const memDigitsW = surface.digits(memCard.x + 2, digitY(memCard), memStr, palette.whiteHex)
+    if (memCard.columns >= 30) {
+      drawMiniSparkCurve(memCard, memCard.x + 4 + memDigitsW, state.history.mem, 0, 1, memColorHex, palette)
+    }
     const denom = Math.max(1, snap.memory.totalBytes)
     surface.segmentedBar(
       memCard.x + 2,
-      (memCard.y + memCard.rows - 1) * 2,
+      railY(memCard),
       memCard.columns - 4,
       [
         { share: snap.memory.appBytes / denom, color: palette.memAppHex },
@@ -639,33 +628,20 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
       palette.raisedHex,
     )
 
-    // 3. Network KPI Card with live packet flow comets!
+    // 3. Network KPI Card with sleek 1-pixel packet comet rail
     surface.card(netCard, palette, palette.netRxHex)
     const rateKpi = formatCompactKpiRate(rxVal)
-    surface.digits(netCard.x + 2, (netCard.y + 2) * 2, rateKpi.num, palette.whiteHex)
+    surface.digits(netCard.x + 2, digitY(netCard), rateKpi.num, palette.whiteHex)
     surface.drawPacketFlow(netCard, snap.network.rxBytesPerSec, snap.network.txBytesPerSec, frame.delta || 33, palette)
 
-    // 4. Storage & Load KPI Card
-    surface.card(diskCard, palette, palette.diskHex)
-    const disks = snap.disks.slice(0, 2)
-    for (let i = 0; i < disks.length; i++) {
-      const d = disks[i]
-      if (!d) {
-        continue
-      }
-      const barY = (diskCard.y + 3 + i * 2) * 2
-      if (barY < (diskCard.y + diskCard.rows) * 2 - 1) {
-        surface.hBar(
-          diskCard.x + 2,
-          barY,
-          diskCard.columns - 4,
-          d.ratio,
-          d.ratio >= 0.85 ? palette.highHex : palette.diskHex,
-          palette.raisedHex,
-          palette.panelHex,
-        )
-      }
-    }
+    // 4. Storage KPI Card with matching 3x5 hero numeral & 1-pixel capacity rail
+    const primaryDisk = snap.disks[0]
+    const diskRatio = primaryDisk ? primaryDisk.ratio : 0
+    const diskAccent = diskRatio >= 0.85 ? palette.highHex : palette.diskHex
+    surface.card(diskCard, palette, diskAccent)
+    const diskStr = `${Math.round(diskRatio * 100)}%`
+    surface.digits(diskCard.x + 2, digitY(diskCard), diskStr, palette.whiteHex)
+    surface.hBar(diskCard.x + 2, railY(diskCard), diskCard.columns - 4, diskRatio, diskAccent, palette.raisedHex, palette.panelHex)
 
     return { cpuVal, memUsedGiB, memRatio, rxVal, loadVal }
   }
@@ -689,7 +665,7 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
       frame,
       { x: cpuCard.x, y: cpuCard.y + 1, columns: cpuCard.columns - 2, rows: 1 },
       cpuCard.y + 1,
-      `usr ${Math.round(snap.cpu.user * 100)}% sys ${Math.round(snap.cpu.sys * 100)}%`,
+      `usr ${Math.round(snap.cpu.user * 100)}% · sys ${Math.round(snap.cpu.sys * 100)}%`,
       faint,
       cpuEnd,
     )
@@ -731,7 +707,7 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
         netCard.y + 2,
         `rx ${formatBytesCompact(snap.network.rxTotalBytes)}`,
         faint,
-        netCard.x + 20,
+        netCard.x + 19,
       )
       drawRightText(
         frame,
@@ -739,11 +715,12 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
         netCard.y + 3,
         `tx ${formatBytesCompact(snap.network.txTotalBytes)}`,
         faint,
-        netCard.x + 20,
+        netCard.x + 19,
       )
     }
 
-    // 4. Storage & Load labels
+    // 4. Storage labels
+    const primaryDisk = snap.disks[0]
     const storEnd = text(frame, diskCard.x + 2, diskCard.y + 1, "Storage", bold, diskCard) + 1
     drawRightText(
       frame,
@@ -753,26 +730,22 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
       muted,
       storEnd,
     )
-    const disks = snap.disks.slice(0, 2)
-    for (let i = 0; i < disks.length; i++) {
-      const d = disks[i]
-      if (!d) {
-        continue
-      }
-      const rowY = diskCard.y + 2 + i * 2
-      if (rowY >= diskCard.y + diskCard.rows - 1) {
-        break
-      }
-      const statStr = `${formatBytesCompact(d.usedBytes)}/${formatBytesCompact(d.totalBytes)}`
-      const labelRoom = Math.max(4, diskCard.columns - widthOf(statStr) - 5)
-      const labelEnd = text(frame, diskCard.x + 2, rowY, truncate(d.label, labelRoom), muted, diskCard) + 1
+    if (primaryDisk && diskCard.columns >= 26) {
       drawRightText(
         frame,
-        { x: diskCard.x, y: rowY, columns: diskCard.columns - 2, rows: 1 },
-        rowY,
-        statStr,
+        { x: diskCard.x, y: diskCard.y + 2, columns: diskCard.columns - 2, rows: 1 },
+        diskCard.y + 2,
+        truncate(primaryDisk.label, Math.max(6, diskCard.columns - 18)),
+        muted,
+        diskCard.x + 16,
+      )
+      drawRightText(
+        frame,
+        { x: diskCard.x, y: diskCard.y + 3, columns: diskCard.columns - 2, rows: 1 },
+        diskCard.y + 3,
+        `${formatBytesCompact(primaryDisk.usedBytes)} / ${formatBytesCompact(primaryDisk.totalBytes)}`,
         faint,
-        labelEnd,
+        diskCard.x + 16,
       )
     }
   }
@@ -887,12 +860,11 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
       plot.peak = 1
     }
 
-    // Horizontal subtle pixel gridlines at 25%, 50%, 75%.
+    // Razor-thin 1-dot Braille horizontal gridlines at 25%, 50%, 75% (priority 0, behind curves).
+    const gridHex = mixHex(palette.panelHex, palette.faintHex, 0.32)
     for (let g = 1; g <= 3; g++) {
-      const gy = plot.top + Math.round((plot.height * g) / 4)
-      for (let x = plot.left; x < plot.left + plot.width; x += 2) {
-        surface.dot(x, gy, palette.gridHex, 0.9)
-      }
+      const gy = plot.top + (plot.height * g) / 4
+      overlay.lineFromPx(plot.left, gy, plot.left + plot.width - 1, gy, gridHex, 0, true)
     }
 
     const levelOf = (val: number) =>
@@ -970,15 +942,12 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
   }
 
   function drawMainChartText(frame: Frame, rect: Rect, state: AppState, palette: Palette): void {
-    const bold = panelStyle(palette, { fg: palette.fg, bold: true })
     const faint = panelStyle(palette, { fg: palette.faint })
     const muted = panelStyle(palette, { fg: palette.muted })
 
+    // Unified quiet tab bar (no redundant title prefix).
     let tx = rect.x + 2
-    tx = text(frame, tx, rect.y + 1, chartModeLabel(state.chartMode), bold, rect) + 2
-
-    // Mode tabs [1:CPU] [2:NET] [3:MEM] [4:RIDGE] [5:AUDIO] [6:ISO] (compact when narrow)
-    const compactTabs = rect.columns < 76
+    const compactTabs = rect.columns < 56
     const modes: readonly (readonly [string, ChartMode, string])[] = [
       ["1", "cpu", compactTabs ? "C" : "CPU"],
       ["2", "net", compactTabs ? "N" : "NET"],
@@ -992,15 +961,15 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
       if (!m) {
         continue
       }
-      const pill = ` ${m[0]}:${m[2]} `
+      const active = state.chartMode === m[1]
+      const pill = active ? ` ${m[0]} ${m[2]} ` : `${m[0]} ${m[2]}`
       if (tx + widthOf(pill) > rect.x + rect.columns - 2) {
         continue
       }
-      const active = state.chartMode === m[1]
       const style: StyleInput = active
         ? { bg: palette.accentBg, fg: palette.accentFg, bold: true }
-        : panelStyle(palette, { fg: palette.faint })
-      tx = text(frame, tx, rect.y + 1, pill, style, rect) + 1
+        : faint
+      tx = text(frame, tx, rect.y + 1, pill, style, rect) + 2
     }
 
     if (state.chartMode === "audio") {
@@ -1159,9 +1128,9 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
       frame.pointer.y,
       palette,
     )
-    // Thermal scale swatches in top-right when not hovering a core
+    // Quiet 5-step thermal ramp in top-right when not hovering a core
     if (dieHover.hoveredCore < 0 && rect.columns >= 36) {
-      const startX = rect.x + rect.columns - 16
+      const startX = rect.x + rect.columns - 12
       for (let step = 0; step < 5; step++) {
         surface.block(
           startX + step * 2,
@@ -1181,18 +1150,16 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
     smoothedCores: readonly number[],
     palette: Palette,
   ): void {
-    const bold = panelStyle(palette, { fg: palette.fg, bold: true })
     const faint = panelStyle(palette, { fg: palette.faint })
+    const activeTab: StyleInput = { bg: palette.accentBg, fg: palette.accentFg, bold: true }
 
-    if (state.rightPanelMode === "radar") {
-      text(frame, rect.x + 2, rect.y + 1, "Polar Radar", bold, rect)
-      drawRightText(
-        frame,
-        { x: rect.x, y: rect.y + 1, columns: rect.columns - 2, rows: 1 },
-        rect.y + 1,
-        "d: die",
-        faint,
-      )
+    // Matching quiet tab toggle on the right card: Silicon | Radar (d)
+    const isRadar = state.rightPanelMode === "radar"
+    let tx = rect.x + 2
+    tx = text(frame, tx, rect.y + 1, isRadar ? "Silicon" : " Silicon ", isRadar ? faint : activeTab, rect) + 2
+    text(frame, tx, rect.y + 1, isRadar ? " Radar " : "Radar", isRadar ? activeTab : faint, rect)
+
+    if (isRadar) {
       const snap = state.snapshot
       const memRatio = snap.memory.totalBytes > 0 ? clamp(snap.memory.usedBytes / snap.memory.totalBytes, 0, 1) : 0
       const diskRatio = snap.disks[0]?.ratio ?? 0
@@ -1223,8 +1190,6 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
       return
     }
 
-    text(frame, rect.x + 2, rect.y + 1, "Silicon Die", bold, rect)
-
     if (dieHover.hoveredCore >= 0) {
       const note = `C${String(dieHover.hoveredCore).padStart(2, "0")} · ${formatPercent(dieHover.hoveredUsage, 0)}`
       drawRightText(
@@ -1234,9 +1199,6 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
         note,
         panelStyle(palette, { fg: loadColor(dieHover.hoveredUsage, palette), bold: true }),
       )
-    } else if (rect.columns >= 36) {
-      text(frame, rect.x + rect.columns - 21, rect.y + 1, "cool", faint)
-      text(frame, rect.x + rect.columns - 5, rect.y + 1, "hot", faint)
     }
 
     let hottestIdx = 0
@@ -1820,121 +1782,11 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
     const smoothedCores = syncCoreTransitions(frame, state.snapshot.cpu.cores)
 
     if (!wideLayout && !mediumLayout) {
-      if (!state.showProcesses) {
-        // Pure telemetry compact view: full-height CPU curve + Vitals side-by-side
-        const [cpuCard, vitalsCard] = split2(workspace, "columns", -3, -2, 1)
-        const cpuHex = loadHex(state.snapshot.cpu.total, palette)
-        surface.card(cpuCard, palette, cpuHex)
-        drawMiniSparkCurve(cpuCard, cpuCard.x + 2, state.history.cpu, 0, 1, cpuHex, palette)
-
-        const mem = state.snapshot.memory
-        const memRatio = mem.totalBytes > 0 ? clamp(mem.usedBytes / mem.totalBytes, 0, 1) : 0
-        surface.card(vitalsCard, palette, loadHex(memRatio, palette))
-        const denom = Math.max(1, mem.totalBytes)
-        surface.segmentedBar(
-          vitalsCard.x + 2,
-          (vitalsCard.y + 2) * 2,
-          vitalsCard.columns - 4,
-          [
-            { share: mem.appBytes / denom, color: palette.memAppHex },
-            { share: mem.wiredBytes / denom, color: palette.memWiredHex },
-            { share: mem.compressedBytes / denom, color: palette.memCompressedHex },
-          ],
-          palette.raisedHex,
-        )
-        const firstDisk = state.snapshot.disks[0]
-        if (firstDisk && vitalsCard.rows >= 5) {
-          surface.hBar(
-            vitalsCard.x + 2,
-            (vitalsCard.y + 4) * 2,
-            vitalsCard.columns - 4,
-            firstDisk.ratio,
-            palette.diskHex,
-            palette.raisedHex,
-            palette.panelHex,
-          )
-        }
-        surface.flush(frame, frame.rect)
-        overlay.flush(frame, surface)
-        drawHeader(frame, headerRect, state, palette)
-        const cpuTitleEnd =
-          text(
-            frame,
-            cpuCard.x + 2,
-            cpuCard.y + 1,
-            `CPU · ${formatPercent(state.snapshot.cpu.total)}`,
-            panelStyle(palette, { fg: palette.fg, bold: true }),
-            cpuCard,
-          ) + 1
-        drawRightText(
-          frame,
-          { x: cpuCard.x, y: cpuCard.y + 1, columns: cpuCard.columns - 2, rows: 1 },
-          cpuCard.y + 1,
-          `usr ${Math.round(state.snapshot.cpu.user * 100)}% sys ${Math.round(state.snapshot.cpu.sys * 100)}%`,
-          panelStyle(palette, { fg: palette.faint }),
-          cpuTitleEnd,
-        )
-        const memTitleEnd =
-          text(
-            frame,
-            vitalsCard.x + 2,
-            vitalsCard.y + 1,
-            `MEM ${formatBytesCompact(mem.usedBytes)}/${formatBytesCompact(mem.totalBytes)}`,
-            panelStyle(palette, { fg: palette.fg, bold: true }),
-            vitalsCard,
-          ) + 1
-        drawRightText(
-          frame,
-          { x: vitalsCard.x, y: vitalsCard.y + 1, columns: vitalsCard.columns - 2, rows: 1 },
-          vitalsCard.y + 1,
-          formatPercent(memRatio, 0),
-          panelStyle(palette, { fg: loadColor(memRatio, palette), bold: true }),
-          memTitleEnd,
-        )
-        if (firstDisk && vitalsCard.rows >= 5) {
-          text(
-            frame,
-            vitalsCard.x + 2,
-            vitalsCard.y + 3,
-            truncate(`DSK ${firstDisk.label}`, Math.max(4, vitalsCard.columns - 9)),
-            panelStyle(palette, { fg: palette.muted }),
-            vitalsCard,
-          )
-          drawRightText(
-            frame,
-            { x: vitalsCard.x, y: vitalsCard.y + 3, columns: vitalsCard.columns - 2, rows: 1 },
-            vitalsCard.y + 3,
-            `${Math.round(firstDisk.ratio * 100)}%`,
-            panelStyle(palette, { fg: palette.disk }),
-          )
-        }
-        if (vitalsCard.rows >= 6) {
-          text(
-            frame,
-            vitalsCard.x + 2,
-            vitalsCard.y + 5,
-            `▼${formatRate(state.snapshot.network.rxBytesPerSec)}`,
-            panelStyle(palette, { fg: palette.netRx }),
-            vitalsCard,
-          )
-          drawRightText(
-            frame,
-            { x: vitalsCard.x, y: vitalsCard.y + 5, columns: vitalsCard.columns - 2, rows: 1 },
-            vitalsCard.y + 5,
-            `▲${formatRate(state.snapshot.network.txBytesPerSec)}`,
-            panelStyle(palette, { fg: palette.netTx }),
-          )
-        }
-        drawFooter(frame, footerRect, state, palette)
-        drawDialogs(frame, state, palette, selected, callbacks)
-        return
-      }
-
-      const topH = clamp(Math.floor(workspace.rows * 0.34), 5, 7)
-      const [topBand, procCard] = split2(workspace, "rows", topH, -1, 1)
+      const [topBand, procCard]: readonly [Rect, Rect] = state.showProcesses
+        ? split2(workspace, "rows", clamp(Math.floor(workspace.rows * 0.34), 5, 7), -1, 1)
+        : [workspace, EMPTY_RECT]
       const [cpuCard, vitalsCard] = split2(topBand, "columns", -3, -2, 1)
 
-      // Pixel pass
       const cpuHex = loadHex(state.snapshot.cpu.total, palette)
       surface.card(cpuCard, palette, cpuHex)
       drawMiniSparkCurve(cpuCard, cpuCard.x + 2, state.history.cpu, 0, 1, cpuHex, palette)
@@ -1966,12 +1818,13 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
           palette.panelHex,
         )
       }
-      surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
+      if (state.showProcesses) {
+        surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
+      }
 
       surface.flush(frame, frame.rect)
       overlay.flush(frame, surface)
 
-      // Text & component pass
       drawHeader(frame, headerRect, state, palette)
       const cpuTitleEnd =
         text(
@@ -2047,7 +1900,9 @@ export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
         )
       }
 
-      drawProcessesCard(frame, procCard, state, palette, visible, callbacks)
+      if (state.showProcesses) {
+        drawProcessesCard(frame, procCard, state, palette, visible, callbacks)
+      }
       drawFooter(frame, footerRect, state, palette)
       drawDialogs(frame, state, palette, selected, callbacks)
       return

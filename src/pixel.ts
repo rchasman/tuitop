@@ -332,8 +332,9 @@ export function createPixelSurface(): PixelSurface {
   }
 
   /**
-   * Animated packet comet stream inside the Network KPI card: RX streams right in cyan,
-   * TX streams left in violet; count and velocity scale with real throughput.
+   * Sleek single-pixel animated packet comet rail at the bottom of the Network KPI card:
+   * RX glides right in cyan, TX glides left in violet, matching the 1-pixel accent rails on the
+   * other three KPI cards.
    */
   const drawPacketFlow = (
     rect: Rect,
@@ -344,40 +345,39 @@ export function createPixelSurface(): PixelSurface {
   ) => {
     const left = rect.x + 2
     const width = rect.columns - 4
-    const topPx = (rect.y + rect.rows - 1) * 2 - 1
+    const railY = (rect.y + rect.rows - 1) * 2
     if (width < 8 || rect.rows < 5) {
       return
     }
+    block(left, railY, left + width, railY + 1, palette.raisedHex)
     const dt = Math.min(0.1, Math.max(0.008, deltaMs / 1000))
     const rxActivity = clamp(Math.log10(1 + rxRate / 4096) / 4.5, 0.08, 1)
     const txActivity = clamp(Math.log10(1 + txRate / 4096) / 4.5, 0.06, 1)
-    const activeCount = Math.max(4, Math.round(PARTICLE_COUNT * Math.max(rxActivity, txActivity)))
+    const activeCount = Math.max(3, Math.min(10, Math.round(12 * Math.max(rxActivity, txActivity))))
 
     for (let i = 0; i < activeCount; i++) {
       const p = particles[i]
       if (!p) {
         continue
       }
-      const boost = p.isTx ? 0.4 + txActivity * 1.1 : 0.4 + rxActivity * 1.1
+      const boost = p.isTx ? 0.35 + txActivity * 0.95 : 0.35 + rxActivity * 0.95
       p.at += p.speed * boost * dt
       if (p.at >= 1) {
         p.at -= 1
-        p.lane = 0
       }
-      const y = topPx + (p.isTx ? 1 : 0)
       const color = p.isTx ? palette.netTxHex : palette.netRxHex
       const dir = p.isTx ? -1 : 1
       const head = p.isTx
         ? left + width - 1 - Math.floor(p.at * width)
         : left + Math.floor(p.at * width)
-      const tail = 2 + Math.floor(p.speed * 5)
+      const tail = 2 + Math.floor(p.speed * 4)
       for (let back = 0; back <= tail; back++) {
         const px = head - dir * back
         if (px < left || px >= left + width) {
           continue
         }
-        const a = back === 0 ? 1 : 0.55 * (1 - back / (tail + 1)) ** 2
-        dot(px, y, back === 0 ? mixHex(color, palette.whiteHex, 0.45) : color, a)
+        const a = back === 0 ? 0.95 : 0.55 * (1 - back / (tail + 1)) ** 2
+        dot(px, railY, back === 0 ? mixHex(color, palette.whiteHex, 0.35) : color, a)
       }
     }
   }

@@ -124,23 +124,24 @@ export function createBrailleOverlay(): BrailleOverlay {
 }
 
 /**
- * Point-in-pointy-top hexagon test in normalized local coords `(lx, ly)` where `rx` is horizontal
- * half-width and `ry` is vertical half-height.
+ * Point-in-flat-top hexagon test in local coords `(lx, ly)` where `rx` is horizontal half-width
+ * and `ry` is vertical half-height. Flat-top hexagons align razor-straight horizontal top/bottom
+ * edges with terminal half-block pixels, avoiding jagged 1-pixel vertical tip spikes.
  */
-function insidePointyHex(lx: number, ly: number, rx: number, ry: number): boolean {
+function insideFlatHex(lx: number, ly: number, rx: number, ry: number): boolean {
   const ax = Math.abs(lx) / Math.max(0.5, rx)
   const ay = Math.abs(ly) / Math.max(0.5, ry)
   if (ax > 1 || ay > 1) {
     return false
   }
-  return ax * 0.5 + ay <= 1.0
+  return ax + ay * 0.5 <= 1.0
 }
 
 /**
- * Renders the CPU cores as a sculpted Hexagonal Honeycomb Silicon Die:
- * - Solid shaded pointy-top hexagons in an offset honeycomb lattice
- * - Radial ambient thermal glow bleeding onto the wafer substrate
- * - Crisp 2x4 Braille hexagonal rim edges composited over the shaded surface
+ * Renders the CPU cores as a crisp flat-top Hexagonal Honeycomb Silicon Die:
+ * - Solid beveled flat-top hexagons packed in a staggered honeycomb lattice
+ * - Clean dark wafer channels between cells (no noisy dotted borders)
+ * - Subtle radial ambient thermal glow only on hot cores so busy cores stand out
  * - Exact hexagonal mouse hover hit-testing
  */
 export function drawHexSiliconDie(
@@ -167,15 +168,15 @@ export function drawHexSiliconDie(
     return { hoveredCore: -1, hoveredUsage: 0 }
   }
 
-  // Pick honeycomb columns that maximize clean gap-separated hex size.
+  // Pick honeycomb columns that maximize clean flat-top hex size.
   let bestCols = Math.min(count, 4)
   let bestR = 0
-  const maxCols = Math.min(count, Math.max(2, Math.floor(availW / 4)))
+  const maxCols = Math.min(count, Math.max(2, Math.floor(availW / 5)))
   for (let c = 2; c <= maxCols; c++) {
     const rCount = Math.ceil(count / c)
-    const hasOffset = rCount > 1 ? 0.5 : 0
-    const rxFit = availW / ((c + hasOffset) * 2.38)
-    const ryFit = availH / (rCount * 1.78 + 0.6)
+    const rxFit = availW / (c * 1.72 + 0.55)
+    const hasStagger = c > 1 ? 0.5 : 0
+    const ryFit = availH / ((rCount + hasStagger) * 2.25)
     const radius = Math.min(rxFit, ryFit)
     if (radius > bestR) {
       bestR = radius
@@ -185,15 +186,15 @@ export function drawHexSiliconDie(
 
   const gridCols = bestCols
   const gridRows = Math.ceil(count / gridCols)
-  const rx = Math.max(2.0, Math.min(5.0, bestR * 0.96))
-  const ry = Math.max(2.0, Math.min(5.0, bestR * 0.98))
-  // Generous pitch leaves clean dark wafer channels between every hex with no noisy dotted rims.
-  const stepX = rx * 2.38
-  const stepY = ry * 1.78
+  const rx = Math.max(2.4, Math.min(5.4, bestR * 1.05))
+  const ry = Math.max(1.8, Math.min(4.6, bestR * 0.92))
+  // Flat-top honeycomb: adjacent columns interlock horizontally with odd columns shifted down by ry.
+  const stepX = rx * 1.74
+  const stepY = ry * 2.28
 
-  const hasStagger = gridRows > 1
-  const totalW = (gridCols - 1) * stepX + rx * 2 + (hasStagger ? stepX * 0.5 : 0)
-  const totalH = (gridRows - 1) * stepY + ry * 2
+  const hasStagger = gridCols > 1
+  const totalW = (gridCols - 1) * stepX + rx * 2
+  const totalH = (gridRows - 1) * stepY + ry * 2 + (hasStagger ? stepY * 0.5 : 0)
   const originX = leftPx + (availW - totalW) * 0.5 + rx
   const originY = topPx + (availH - totalH) * 0.5 + ry
 
@@ -212,24 +213,24 @@ export function drawHexSiliconDie(
   for (let i = 0; i < count; i++) {
     const col = i % gridCols
     const row = Math.floor(i / gridCols)
-    const stagger = row % 2 === 1 ? stepX * 0.5 : 0
-    cxList.push(originX + col * stepX + stagger)
-    cyList.push(originY + row * stepY)
+    const staggerY = col % 2 === 1 ? stepY * 0.5 : 0
+    cxList.push(originX + col * stepX)
+    cyList.push(originY + row * stepY + staggerY)
   }
 
-  // Pass 1: Soft radial ambient heat bleed onto the dark wafer substrate.
+  // Pass 1: Quiet ambient thermal bleed only around actively loaded cores (> 40%).
   for (let i = 0; i < count; i++) {
     const usage = clamp(cores[i] ?? 0, 0, 1)
-    if (usage < 0.25) {
+    if (usage < 0.4) {
       continue
     }
     const cx = cxList[i] ?? originX
     const cy = cyList[i] ?? originY
-    const pulse = 0.9 + 0.1 * Math.sin(timeSec * 2.1 + i * 0.9)
-    surface.glow(cx, cy, Math.max(rx, ry) * 1.7, thermalCoreHex(usage, palette), usage * 0.26 * pulse, dieClip)
+    const pulse = 0.92 + 0.08 * Math.sin(timeSec * 2.0 + i * 0.9)
+    surface.glow(cx, cy, Math.max(rx, ry) * 1.5, thermalCoreHex(usage, palette), usage * 0.16 * pulse, dieClip)
   }
 
-  // Pass 2: Clean solid-shaded beveled hexagons (pure pixel facets, zero muddy Braille rim).
+  // Pass 2: Crisp beveled flat-top hexagons with clean wafer channels.
   const ptrPy = pointerY * 2 + 0.5
   for (let i = 0; i < count; i++) {
     const usage = clamp(cores[i] ?? 0, 0, 1)
@@ -237,15 +238,15 @@ export function drawHexSiliconDie(
     const cy = cyList[i] ?? originY
 
     const isHovered =
-      pointerX >= 0 && insidePointyHex(pointerX + 0.5 - cx, ptrPy - cy, rx + 0.4, ry + 0.5)
+      pointerX >= 0 && insideFlatHex(pointerX + 0.5 - cx, ptrPy - cy, rx + 0.35, ry + 0.4)
     if (isHovered) {
       hoveredCore = i
       hoveredUsage = usage
     }
 
     const baseColor = thermalCoreHex(usage, palette)
-    const brightCore = mixHex(baseColor, palette.whiteHex, 0.26 + usage * 0.28)
-    const shadowEdge = mixHex(baseColor, palette.bgHex, 0.42)
+    const brightCore = mixHex(baseColor, palette.whiteHex, 0.22 + usage * 0.28)
+    const shadowEdge = mixHex(baseColor, palette.bgHex, 0.4)
 
     const x0 = Math.max(dieClip.left, Math.floor(cx - rx - 0.5))
     const x1 = Math.min(dieClip.right - 1, Math.ceil(cx + rx + 0.5))
@@ -256,22 +257,17 @@ export function drawHexSiliconDie(
       for (let px = x0; px <= x1; px++) {
         const lx = px + 0.5 - cx
         const ly = py + 0.5 - cy
-        if (!insidePointyHex(lx, ly, rx, ry)) {
+        if (!insideFlatHex(lx, ly, rx, ry)) {
           continue
         }
         const nx = lx / rx
         const ny = ly / ry
         const dist = Math.hypot(nx, ny)
-        const edgeDist = 1 - (Math.abs(nx) * 0.5 + Math.abs(ny))
-        const bevel = clamp((-nx * 0.45 - ny * 0.55) * 0.35, -0.28, 0.34)
-        const shimmer = (0.04 + usage * 0.05) * Math.sin(timeSec * 2.1 + i * 1.1 + nx * 2.0)
+        const bevel = clamp((-nx * 0.35 - ny * 0.55) * 0.32, -0.26, 0.3)
+        const shimmer = (0.025 + usage * 0.04) * Math.sin(timeSec * 2.0 + i * 1.1 + nx * 1.8)
         const centerGlow = clamp(1 - dist * 0.62 + shimmer, 0, 1)
-        let tone = mixHex(baseColor, brightCore, centerGlow * (0.35 + usage * 0.6))
-        tone = bevel >= 0 ? mixHex(tone, palette.whiteHex, bevel * 0.5) : mixHex(tone, shadowEdge, -bevel)
-        // Subtle crisp inner highlight on top-left hex edge, dark chamfer on bottom-right edge.
-        if (edgeDist < 0.16 && nx + ny < 0) {
-          tone = mixHex(tone, palette.whiteHex, 0.22)
-        }
+        let tone = mixHex(baseColor, brightCore, centerGlow * (0.28 + usage * 0.65))
+        tone = bevel >= 0 ? mixHex(tone, palette.whiteHex, bevel * 0.45) : mixHex(tone, shadowEdge, -bevel)
         if (isHovered) {
           tone = mixHex(tone, palette.whiteHex, 0.45)
         }
@@ -621,10 +617,10 @@ export function drawIsoSystemStage(
   }
 
   return {
-    cpu: toCell(6.3, 6.3, maxCpuH + 1.2, `◆ CPU ${formatPercent(smoothCpu, 0)}`),
-    mem: toCell(6.2, 14.5, memTotalH + 1.1, `⟐ MEM ${formatPercent(smoothMem, 0)}`),
-    disk: toCell(14.8, 6.2, diskH + 1.1, `⊞ DISK ${Math.round(diskRatio * 100)}%`),
-    net: toCell(14.7, 14.6, Math.max(rxH, txH) + 1.1, `⇄ ${formatRate(snap.network.rxBytesPerSec)}`),
+    cpu: toCell(6.2, 6.2, maxCpuH + 2.0, `◆ CPU ${formatPercent(smoothCpu, 0)}`),
+    mem: toCell(6.2, 14.5, memTotalH + 1.8, `⟐ MEM ${formatPercent(smoothMem, 0)}`),
+    disk: toCell(14.8, 6.2, diskH + 1.8, `⊞ DISK ${Math.round(diskRatio * 100)}%`),
+    net: toCell(14.7, 14.6, Math.max(rxH, txH) + 1.8, `⇄ ${formatRate(snap.network.rxBytesPerSec)}`),
   }
 }
 
