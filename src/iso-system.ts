@@ -145,7 +145,6 @@ function insidePointyHex(lx: number, ly: number, rx: number, ry: number): boolea
  */
 export function drawHexSiliconDie(
   surface: PixelSurface,
-  overlay: BrailleOverlay,
   rect: Rect,
   cores: readonly number[],
   timeSec: number,
@@ -168,15 +167,15 @@ export function drawHexSiliconDie(
     return { hoveredCore: -1, hoveredUsage: 0 }
   }
 
-  // Pick honeycomb columns that maximize hex radius while fitting all cores cleanly.
+  // Pick honeycomb columns that maximize clean gap-separated hex size.
   let bestCols = Math.min(count, 4)
   let bestR = 0
   const maxCols = Math.min(count, Math.max(2, Math.floor(availW / 4)))
   for (let c = 2; c <= maxCols; c++) {
     const rCount = Math.ceil(count / c)
     const hasOffset = rCount > 1 ? 0.5 : 0
-    const rxFit = availW / ((c + hasOffset) * 2.18)
-    const ryFit = availH / (rCount * 1.62 + 0.55)
+    const rxFit = availW / ((c + hasOffset) * 2.38)
+    const ryFit = availH / (rCount * 1.78 + 0.6)
     const radius = Math.min(rxFit, ryFit)
     if (radius > bestR) {
       bestR = radius
@@ -186,10 +185,11 @@ export function drawHexSiliconDie(
 
   const gridCols = bestCols
   const gridRows = Math.ceil(count / gridCols)
-  const rx = Math.max(2.0, Math.min(5.2, bestR * 1.06))
-  const ry = Math.max(2.0, Math.min(5.2, bestR * 1.08))
-  const stepX = rx * 2.16
-  const stepY = ry * 1.62
+  const rx = Math.max(2.0, Math.min(5.0, bestR * 0.96))
+  const ry = Math.max(2.0, Math.min(5.0, bestR * 0.98))
+  // Generous pitch leaves clean dark wafer channels between every hex with no noisy dotted rims.
+  const stepX = rx * 2.38
+  const stepY = ry * 1.78
 
   const hasStagger = gridRows > 1
   const totalW = (gridCols - 1) * stepX + rx * 2 + (hasStagger ? stepX * 0.5 : 0)
@@ -207,7 +207,6 @@ export function drawHexSiliconDie(
   let hoveredCore = -1
   let hoveredUsage = 0
 
-  // Precompute honeycomb centers so we can run glow pass -> solid fill pass -> Braille rim pass.
   const cxList: number[] = []
   const cyList: number[] = []
   for (let i = 0; i < count; i++) {
@@ -218,19 +217,19 @@ export function drawHexSiliconDie(
     cyList.push(originY + row * stepY)
   }
 
-  // Pass 1: Ambient radial thermal bleed on the wafer substrate from busy cores.
+  // Pass 1: Soft radial ambient heat bleed onto the dark wafer substrate.
   for (let i = 0; i < count; i++) {
     const usage = clamp(cores[i] ?? 0, 0, 1)
-    if (usage < 0.22) {
+    if (usage < 0.25) {
       continue
     }
     const cx = cxList[i] ?? originX
     const cy = cyList[i] ?? originY
-    const pulse = 0.88 + 0.12 * Math.sin(timeSec * 2.2 + i * 0.9)
-    surface.glow(cx, cy, Math.max(rx, ry) * 1.85, thermalCoreHex(usage, palette), usage * 0.34 * pulse, dieClip)
+    const pulse = 0.9 + 0.1 * Math.sin(timeSec * 2.1 + i * 0.9)
+    surface.glow(cx, cy, Math.max(rx, ry) * 1.7, thermalCoreHex(usage, palette), usage * 0.26 * pulse, dieClip)
   }
 
-  // Pass 2: Sculpted solid-shaded pointy-top hexagons + 2x4 Braille hexagonal borders.
+  // Pass 2: Clean solid-shaded beveled hexagons (pure pixel facets, zero muddy Braille rim).
   const ptrPy = pointerY * 2 + 0.5
   for (let i = 0; i < count; i++) {
     const usage = clamp(cores[i] ?? 0, 0, 1)
@@ -245,57 +244,38 @@ export function drawHexSiliconDie(
     }
 
     const baseColor = thermalCoreHex(usage, palette)
-    const brightCore = mixHex(baseColor, palette.whiteHex, 0.28 + usage * 0.26)
-    const shadowEdge = mixHex(baseColor, palette.bgHex, 0.34)
+    const brightCore = mixHex(baseColor, palette.whiteHex, 0.26 + usage * 0.28)
+    const shadowEdge = mixHex(baseColor, palette.bgHex, 0.42)
 
     const x0 = Math.max(dieClip.left, Math.floor(cx - rx - 0.5))
     const x1 = Math.min(dieClip.right - 1, Math.ceil(cx + rx + 0.5))
     const y0 = Math.max(dieClip.top, Math.floor(cy - ry - 0.5))
     const y1 = Math.min(dieClip.bottom - 1, Math.ceil(cy + ry + 0.5))
 
-    const fillRx = Math.max(1.2, rx - 0.38)
-    const fillRy = Math.max(1.2, ry - 0.38)
     for (let py = y0; py <= y1; py++) {
       for (let px = x0; px <= x1; px++) {
         const lx = px + 0.5 - cx
         const ly = py + 0.5 - cy
-        if (!insidePointyHex(lx, ly, fillRx, fillRy)) {
+        if (!insidePointyHex(lx, ly, rx, ry)) {
           continue
         }
         const nx = lx / rx
         const ny = ly / ry
         const dist = Math.hypot(nx, ny)
-        // Directional upper-left bevel + gentle constant-frequency thermal shimmer.
-        const bevel = clamp((-nx * 0.4 - ny * 0.55) * 0.32, -0.25, 0.3)
+        const edgeDist = 1 - (Math.abs(nx) * 0.5 + Math.abs(ny))
+        const bevel = clamp((-nx * 0.45 - ny * 0.55) * 0.35, -0.28, 0.34)
         const shimmer = (0.04 + usage * 0.05) * Math.sin(timeSec * 2.1 + i * 1.1 + nx * 2.0)
-        const centerGlow = clamp(1 - dist * 0.65 + shimmer, 0, 1)
+        const centerGlow = clamp(1 - dist * 0.62 + shimmer, 0, 1)
         let tone = mixHex(baseColor, brightCore, centerGlow * (0.35 + usage * 0.6))
-        tone = bevel >= 0 ? mixHex(tone, palette.whiteHex, bevel * 0.45) : mixHex(tone, shadowEdge, -bevel)
+        tone = bevel >= 0 ? mixHex(tone, palette.whiteHex, bevel * 0.5) : mixHex(tone, shadowEdge, -bevel)
+        // Subtle crisp inner highlight on top-left hex edge, dark chamfer on bottom-right edge.
+        if (edgeDist < 0.16 && nx + ny < 0) {
+          tone = mixHex(tone, palette.whiteHex, 0.22)
+        }
         if (isHovered) {
-          tone = mixHex(tone, palette.whiteHex, 0.4)
+          tone = mixHex(tone, palette.whiteHex, 0.45)
         }
         surface.dotSmooth(px, py, tone)
-      }
-    }
-
-    // Crisp 6-edge 2x4 Braille outline around each hexagon.
-    const verts: readonly (readonly [number, number])[] = [
-      [cx, cy - ry],
-      [cx + rx, cy - ry * 0.5],
-      [cx + rx, cy + ry * 0.5],
-      [cx, cy + ry],
-      [cx - rx, cy + ry * 0.5],
-      [cx - rx, cy - ry * 0.5],
-    ]
-    const rimColor = isHovered
-      ? palette.whiteHex
-      : mixHex(baseColor, palette.whiteHex, 0.25 + usage * 0.35)
-    const rimPrio = isHovered ? 5 : 2
-    for (let e = 0; e < 6; e++) {
-      const a = verts[e]
-      const b = verts[(e + 1) % 6]
-      if (a && b) {
-        overlay.lineFromPx(a[0], a[1], b[0], b[1], rimColor, rimPrio)
       }
     }
   }
@@ -540,10 +520,8 @@ export function drawIsoSystemStage(
   overlay: BrailleOverlay,
   rect: Rect,
   state: AppState,
-  smoothedCores: readonly number[],
   smoothCpu: number,
   smoothMem: number,
-  smoothNet: number,
   isoPhase: number,
   palette: Palette,
 ): IsoStageLabels | null {
@@ -573,16 +551,15 @@ export function drawIsoSystemStage(
     overlay,
   }
 
-  // 1. Perspective isometric Braille floor grid (priority 0 so solid boxes occlude it cleanly).
-  const gridColor = mixHex(palette.panelHex, palette.mutedHex, 0.28)
-  for (let g = 2; g <= 18; g += 2) {
-    const a = projectIso(cam, g, 2, 0)
-    const b = projectIso(cam, g, 18, 0)
-    overlay.lineFromPx(a.px, a.py, b.px, b.py, gridColor, 0, true)
-    const c = projectIso(cam, 2, g, 0)
-    const d = projectIso(cam, 18, g, 0)
-    overlay.lineFromPx(c.px, c.py, d.px, d.py, gridColor, 0, true)
-  }
+  // 1. Minimal outer isometric floor frame (clean, uncluttered so towers read crisply at any size).
+  const gridColor = mixHex(palette.panelHex, palette.mutedHex, 0.3)
+  drawIsoRing(cam, 10, 10, 16, 0, gridColor, true)
+  const midA = projectIso(cam, 10, 2, 0)
+  const midB = projectIso(cam, 10, 18, 0)
+  overlay.lineFromPx(midA.px, midA.py, midB.px, midB.py, gridColor, 0, true)
+  const midC = projectIso(cam, 2, 10, 0)
+  const midD = projectIso(cam, 18, 10, 0)
+  overlay.lineFromPx(midC.px, midC.py, midD.px, midD.py, gridColor, 0, true)
 
   // 2. Compute live subsystem heights from real OS telemetry.
   const snap = state.snapshot
@@ -596,81 +573,44 @@ export function drawIsoSystemStage(
   const rxNorm = clamp(Math.log10(1 + snap.network.rxBytesPerSec / 4096) / 4.5, 0.08, 1)
   const txNorm = clamp(Math.log10(1 + snap.network.txBytesPerSec / 4096) / 4.5, 0.06, 1)
 
-  // Group CPU cores into a 2x2 sculptural cluster of 4 live pillars.
-  const clusterCount = 4
-  const clusterLoads: number[] = [0, 0, 0, 0]
-  if (smoothedCores.length > 0) {
-    const perCluster = Math.max(1, Math.ceil(smoothedCores.length / clusterCount))
-    for (let c = 0; c < clusterCount; c++) {
-      let sum = 0
-      let n = 0
-      for (let k = c * perCluster; k < Math.min(smoothedCores.length, (c + 1) * perCluster); k++) {
-        sum += smoothedCores[k] ?? 0
-        n += 1
-      }
-      clusterLoads[c] = n > 0 ? sum / n : smoothCpu
-    }
-  } else {
-    clusterLoads.fill(smoothCpu)
-  }
-
   // 3. Draw back-to-front (painter's order: small wx + wy first!).
-  // A. CPU Core Cluster (back-center around wx=6, wy=6)
-  const cpuPos: readonly (readonly [number, number])[] = [
-    [5.2, 5.2],
-    [7.4, 5.2],
-    [5.2, 7.4],
-    [7.4, 7.4],
-  ]
-  const cpuCenter = projectIso(cam, 6.3, 6.3, 0)
-  surface.glow(cpuCenter.px, cpuCenter.py, scale * 4.2, thermalCoreHex(smoothCpu, palette), 0.38, clip)
-  drawIsoRing(cam, 6.3, 6.3, 5.6, 0.05, mixHex(thermalCoreHex(smoothCpu, palette), palette.whiteHex, 0.2), true)
-  let maxCpuH = 1.2
-  for (let i = 0; i < 4; i++) {
-    const pos = cpuPos[i]
-    const load = clusterLoads[i] ?? smoothCpu
-    const h = clamp(0.8 + load * 5.8, 0.8, 6.6)
-    if (h > maxCpuH) {
-      maxCpuH = h
-    }
-    if (pos) {
-      drawIsoShadow(surface, cam, pos[0], pos[1], 1.75, 0, h)
-      drawSolidIsoBox(surface, cam, pos[0], pos[1], 1.75, 0, h, thermalCoreHex(load, palette), palette, load * 0.14)
-    }
-  }
+  // A. CPU Core Pillar (back-center around wx=6.2, wy=6.2) — one bold, readable monolith + side accent
+  const cpuCenter = projectIso(cam, 6.2, 6.2, 0)
+  surface.glow(cpuCenter.px, cpuCenter.py, scale * 3.8, thermalCoreHex(smoothCpu, palette), 0.34, clip)
+  const maxCpuH = clamp(1.2 + smoothCpu * 5.6, 1.2, 6.8)
+  drawIsoShadow(surface, cam, 6.2, 6.2, 3.2, 0, maxCpuH)
+  drawSolidIsoBox(surface, cam, 6.2, 6.2, 3.2, 0, maxCpuH, thermalCoreHex(smoothCpu, palette), palette, smoothCpu * 0.14)
 
   // B. Storage Monolith (back-right around wx=14.8, wy=6.2)
   const diskCenter = projectIso(cam, 14.8, 6.2, 0)
-  surface.glow(diskCenter.px, diskCenter.py, scale * 3.0, palette.diskHex, 0.26, clip)
-  drawIsoShadow(surface, cam, 14.8, 6.2, 2.8, 0, diskH)
-  drawSolidIsoBox(surface, cam, 14.8, 6.2, 2.8, 0, diskH, palette.diskHex, palette, 0.08)
+  surface.glow(diskCenter.px, diskCenter.py, scale * 2.8, palette.diskHex, 0.24, clip)
+  drawIsoShadow(surface, cam, 14.8, 6.2, 3.0, 0, diskH)
+  drawSolidIsoBox(surface, cam, 14.8, 6.2, 3.0, 0, diskH, palette.diskHex, palette, 0.08)
 
   // C. Memory Multi-Tier Stack (front-left around wx=6.2, wy=14.5)
   const memCenter = projectIso(cam, 6.2, 14.5, 0)
-  surface.glow(memCenter.px, memCenter.py, scale * 3.4, palette.memAppHex, 0.28, clip)
+  surface.glow(memCenter.px, memCenter.py, scale * 3.0, palette.memAppHex, 0.24, clip)
   const memTotalH = appH + wiredH + compH
   drawIsoShadow(surface, cam, 6.2, 14.5, 3.0, 0, memTotalH)
   drawSolidIsoBox(surface, cam, 6.2, 14.5, 3.0, 0, appH, palette.memAppHex, palette, 0.06)
-  drawSolidIsoBox(surface, cam, 6.2, 14.5, 2.8, appH, wiredH, palette.memWiredHex, palette, 0.08)
-  drawSolidIsoBox(surface, cam, 6.2, 14.5, 2.6, appH + wiredH, compH, palette.memCompressedHex, palette, 0.12)
-  drawIsoRing(cam, 6.2, 14.5, 4.2, memTotalH * 0.92, palette.memCachedHex, true)
+  drawSolidIsoBox(surface, cam, 6.2, 14.5, 2.85, appH, wiredH, palette.memWiredHex, palette, 0.08)
+  drawSolidIsoBox(surface, cam, 6.2, 14.5, 2.7, appH + wiredH, compH, palette.memCompressedHex, palette, 0.12)
 
   // D. Network Dual Conduit Towers (front-right around wx=14.6, wy=14.6)
-  const rxH = clamp(0.8 + rxNorm * 4.4, 0.8, 5.2)
-  const txH = clamp(0.7 + txNorm * 4.0, 0.7, 4.8)
+  const rxH = clamp(0.9 + rxNorm * 4.4, 0.9, 5.3)
+  const txH = clamp(0.8 + txNorm * 4.0, 0.8, 4.9)
   const netCenter = projectIso(cam, 14.6, 14.6, 0)
-  surface.glow(netCenter.px, netCenter.py, scale * 3.2, palette.netRxHex, 0.3, clip)
-  drawIsoShadow(surface, cam, 13.7, 14.6, 1.65, 0, rxH)
-  drawSolidIsoBox(surface, cam, 13.7, 14.6, 1.65, 0, rxH, palette.netRxHex, palette, rxNorm * 0.18)
-  drawIsoShadow(surface, cam, 15.7, 14.6, 1.65, 0, txH)
-  drawSolidIsoBox(surface, cam, 15.7, 14.6, 1.65, 0, txH, palette.netTxHex, palette, txNorm * 0.18)
+  surface.glow(netCenter.px, netCenter.py, scale * 2.8, palette.netRxHex, 0.26, clip)
+  drawIsoShadow(surface, cam, 13.5, 14.6, 1.8, 0, rxH)
+  drawSolidIsoBox(surface, cam, 13.5, 14.6, 1.8, 0, rxH, palette.netRxHex, palette, rxNorm * 0.16)
+  drawIsoShadow(surface, cam, 15.8, 14.6, 1.8, 0, txH)
+  drawSolidIsoBox(surface, cam, 15.8, 14.6, 1.8, 0, txH, palette.netTxHex, palette, txNorm * 0.16)
 
-  // 4. Live 3D parabolic flying data-packet arcs connecting subsystems (continuous phase, zero jitter).
+  // 4. Clean 3D parabolic flying data-packet arcs connecting subsystems (continuous phase, zero jitter).
   const rxArcPhase = (isoPhase * 0.55) % 1
-  drawDataArc(surface, cam, [13.7, 14.6, rxH + 0.3], [7.4, 7.4, maxCpuH * 0.75], 3.2, rxArcPhase, palette.netRxHex, palette.whiteHex, 3)
-  drawDataArc(surface, cam, [6.2, 7.4, maxCpuH * 0.7], [6.2, 14.5, memTotalH + 0.2], 2.6, (isoPhase * 0.42 + 0.33) % 1, palette.memAppHex, palette.whiteHex, 2)
-  drawDataArc(surface, cam, [7.4, 6.2, maxCpuH * 0.65], [14.8, 6.2, diskH + 0.2], 2.4, (isoPhase * 0.34 + 0.6) % 1, palette.diskHex, palette.whiteHex, 2)
-  drawDataArc(surface, cam, [7.4, 7.4, maxCpuH * 0.55], [15.7, 14.6, txH + 0.3], 2.8, (isoPhase * 0.48 + 0.15) % 1, palette.netTxHex, palette.whiteHex, 2)
+  drawDataArc(surface, cam, [13.5, 14.6, rxH + 0.3], [6.2, 6.2, maxCpuH * 0.78], 3.0, rxArcPhase, palette.netRxHex, palette.whiteHex, 2)
+  drawDataArc(surface, cam, [6.2, 6.2, maxCpuH * 0.72], [6.2, 14.5, memTotalH + 0.2], 2.4, (isoPhase * 0.42 + 0.33) % 1, palette.memAppHex, palette.whiteHex, 2)
+  drawDataArc(surface, cam, [6.2, 6.2, maxCpuH * 0.65], [14.8, 6.2, diskH + 0.2], 2.2, (isoPhase * 0.34 + 0.6) % 1, palette.diskHex, palette.whiteHex, 2)
 
   // Compute callout label anchors in terminal cell coordinates.
   const toCell = (wx: number, wy: number, wz: number, label: string) => {

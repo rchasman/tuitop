@@ -23,6 +23,12 @@ import {
   widthOf,
   wrap,
 } from "tui"
+import {
+  type AudioFrame,
+  type AudioTapClient,
+  createAudioVisualRenderer,
+  createSilentAudioFrame,
+} from "./audio.ts"
 import { createBrailleRenderer } from "./braille.ts"
 import {
   clamp,
@@ -202,6 +208,9 @@ function chartModeLabel(mode: ChartMode): string {
   if (mode === "iso") {
     return "System Topology"
   }
+  if (mode === "audio") {
+    return "Live Audio"
+  }
   if (mode === "net") {
     return "Network I/O"
   }
@@ -217,10 +226,10 @@ function chartModeLabel(mode: ChartMode): string {
 function footerHints(state: AppState): readonly (readonly [string, string])[] {
   if (state.wallMode) {
     return [
-      ["b", "shader/braille"],
+      ["b", "aurora/ridge/audio"],
+      ["a", "audio src"],
       ["w / Esc", "exit wall"],
       ["t", "theme"],
-      ["spc", "pause"],
       ["q", "quit"],
     ]
   }
@@ -232,10 +241,11 @@ function footerHints(state: AppState): readonly (readonly [string, string])[] {
   }
   if (!state.showProcesses) {
     return [
-      ["1-5", "view"],
+      ["1-6", "view"],
       ["d", "hex/radar"],
       ["v", "procs"],
       ["w", "wall"],
+      ["a", "audio src"],
       ["spc", "pause"],
       ["t", "theme"],
       ["?", "help"],
@@ -243,7 +253,7 @@ function footerHints(state: AppState): readonly (readonly [string, string])[] {
     ]
   }
   return [
-    ["1-5", "view"],
+    ["1-6", "view"],
     ["d", "hex/radar"],
     ["v", "hide procs"],
     ["w", "wall"],
@@ -252,7 +262,6 @@ function footerHints(state: AppState): readonly (readonly [string, string])[] {
     ["g", "group"],
     ["↵", "info"],
     ["k", "signal"],
-    ["spc", "pause"],
     ["t", "theme"],
     ["?", "help"],
     ["q", "quit"],
@@ -281,6 +290,9 @@ function chartAccentHex(mode: ChartMode, palette: Palette): number {
   }
   if (mode === "mem") {
     return palette.memAppHex
+  }
+  if (mode === "audio") {
+    return palette.violetHex
   }
   if (mode === "ridge") {
     return palette.cyanHex
@@ -378,13 +390,15 @@ export interface ViewRenderer {
   readonly render: (frame: Frame, state: AppState, callbacks: ViewCallbacks) => void
 }
 
-export function createViewRenderer(): ViewRenderer {
+export function createViewRenderer(audioClient?: AudioTapClient): ViewRenderer {
   const surface: PixelSurface = createPixelSurface()
   const overlay = createBrailleOverlay()
   const braille = createBrailleRenderer()
+  const audioVis = createAudioVisualRenderer()
   const curveHeights = new Float32Array(1024)
   let isoPhase = 0
   let isoLabels: IsoStageLabels | null = null
+  let currentAudio: AudioFrame = createSilentAudioFrame()
 
   // Smooth spring/easing transitions for hero KPIs, ambient wall shader, and per-core thermal tiles.
   const cpuShown = createTransition(0, { duration: 420 })
@@ -767,12 +781,30 @@ export function createViewRenderer(): ViewRenderer {
     frame: Frame,
     rect: Rect,
     state: AppState,
-    smoothedCores: readonly number[],
     palette: Palette,
   ): void {
     const mode = state.chartMode
     const accentHex = chartAccentHex(mode, palette)
     surface.card(rect, palette, accentHex)
+
+    if (mode === "audio") {
+      plot.width = 0
+      plot.hoverAt = -1
+      isoLabels = null
+      currentAudio = audioClient
+        ? audioClient.current(frame.time / 1000, state.audioSim)
+        : createSilentAudioFrame()
+      audioVis.drawPixelsAndOverlay(
+        surface,
+        overlay,
+        rect,
+        currentAudio,
+        frame.delta || 33,
+        palette,
+        palette.panelHex,
+      )
+      return
+    }
 
     if (mode === "iso") {
       plot.width = 0
@@ -780,17 +812,10 @@ export function createViewRenderer(): ViewRenderer {
       const snap = state.snapshot
       const memRatio =
         snap.memory.totalBytes > 0 ? clamp(snap.memory.usedBytes / snap.memory.totalBytes, 0, 1) : 0
-      const netNorm = clamp(
-        Math.log10(1 + (snap.network.rxBytesPerSec + snap.network.txBytesPerSec) / 4096) / 5,
-        0,
-        1,
-      )
       wallCpuSmooth.to(snap.cpu.total)
       wallMemSmooth.to(memRatio)
-      wallNetSmooth.to(netNorm)
       const sCpu = wallCpuSmooth.update(frame)
       const sMem = wallMemSmooth.update(frame)
-      const sNet = wallNetSmooth.update(frame)
       const dt = clamp((frame.delta || 33) / 1000, 0.004, 0.06)
       isoPhase += dt * (0.65 + sCpu * 0.55)
       isoLabels = drawIsoSystemStage(
@@ -798,10 +823,8 @@ export function createViewRenderer(): ViewRenderer {
         overlay,
         rect,
         state,
-        smoothedCores,
         sCpu,
         sMem,
-        sNet,
         isoPhase,
         palette,
       )
@@ -954,14 +977,15 @@ export function createViewRenderer(): ViewRenderer {
     let tx = rect.x + 2
     tx = text(frame, tx, rect.y + 1, chartModeLabel(state.chartMode), bold, rect) + 2
 
-    // Mode tabs [1:ISO] [2:CPU] [3:NET] [4:MEM] [5:RIDGE] (compact labels when narrow so all 5 fit)
-    const compactTabs = rect.columns < 70
+    // Mode tabs [1:CPU] [2:NET] [3:MEM] [4:RIDGE] [5:AUDIO] [6:ISO] (compact when narrow)
+    const compactTabs = rect.columns < 76
     const modes: readonly (readonly [string, ChartMode, string])[] = [
-      ["1", "iso", compactTabs ? "I" : "ISO"],
-      ["2", "cpu", compactTabs ? "C" : "CPU"],
-      ["3", "net", compactTabs ? "N" : "NET"],
-      ["4", "mem", compactTabs ? "M" : "MEM"],
-      ["5", "ridge", compactTabs ? "R" : "RIDGE"],
+      ["1", "cpu", compactTabs ? "C" : "CPU"],
+      ["2", "net", compactTabs ? "N" : "NET"],
+      ["3", "mem", compactTabs ? "M" : "MEM"],
+      ["4", "ridge", compactTabs ? "R" : "RIDGE"],
+      ["5", "audio", compactTabs ? "A" : "AUDIO"],
+      ["6", "iso", compactTabs ? "I" : "ISO"],
     ]
     for (let i = 0; i < modes.length; i++) {
       const m = modes[i]
@@ -977,6 +1001,12 @@ export function createViewRenderer(): ViewRenderer {
         ? { bg: palette.accentBg, fg: palette.accentFg, bold: true }
         : panelStyle(palette, { fg: palette.faint })
       tx = text(frame, tx, rect.y + 1, pill, style, rect) + 1
+    }
+
+    if (state.chartMode === "audio") {
+      const src = audioClient ? audioClient.statusLabel(state.audioSim) : "SYNTH DEMO"
+      audioVis.drawText(frame, rect, currentAudio, src, palette, { bg: palette.panel })
+      return
     }
 
     if (state.chartMode === "iso") {
@@ -1122,7 +1152,6 @@ export function createViewRenderer(): ViewRenderer {
     }
     dieHover = drawHexSiliconDie(
       surface,
-      overlay,
       rect,
       smoothedCores,
       frame.time / 1000,
@@ -1626,10 +1655,11 @@ export function createViewRenderer(): ViewRenderer {
           })
           const inner = inset(box, [0, 1])
           const entries: readonly (readonly [string, string])[] = [
-            ["1-5", "Switch stage (ISO 3D / CPU / Net / Mem / Braille Ridge)"],
+            ["1-6", "Switch stage (CPU / Net / Mem / Ridge / Audio / ISO)"],
             ["d", "Toggle right panel (Hex Silicon Die / Braille Radar)"],
             ["v / Tab", "Show or hide Processes panel (expand visualizers)"],
-            ["w / b", "Toggle ambient wall (b switches Aurora / Braille Ridge)"],
+            ["w / b", "Toggle wall (b cycles Aurora / Braille Ridge / Audio)"],
+            ["a", "Toggle audio source (Live System Audio / Synth Demo)"],
             ["Mouse hover", "Scrub main chart history & inspect Silicon Die cores"],
             ["↑ / ↓ / wheel", "Move selection in process list"],
             ["/", "Filter processes by name, app, user, or PID"],
@@ -1661,6 +1691,29 @@ export function createViewRenderer(): ViewRenderer {
 
     const [headerRect, stageRect, footerRect] = split3(frame.rect, "rows", 1, -1, 1)
     surface.resize(frame.rect.columns, frame.rect.rows, palette.bgHex)
+    overlay.reset(frame.rect)
+
+    if (state.wallStyle === "audio") {
+      currentAudio = audioClient
+        ? audioClient.current(frame.time / 1000, state.audioSim)
+        : createSilentAudioFrame()
+      audioVis.drawPixelsAndOverlay(
+        surface,
+        overlay,
+        stageRect,
+        currentAudio,
+        frame.delta || 33,
+        palette,
+        palette.bgHex,
+      )
+      surface.flush(frame, frame.rect)
+      overlay.flush(frame, surface)
+      drawHeader(frame, headerRect, state, palette)
+      drawFooter(frame, footerRect, state, palette)
+      const src = audioClient ? audioClient.statusLabel(state.audioSim) : "SYNTH DEMO"
+      audioVis.drawText(frame, stageRect, currentAudio, src, palette, { bg: palette.bg })
+      return
+    }
 
     if (state.wallStyle === "ridge") {
       surface.flush(frame, frame.rect)
@@ -2004,7 +2057,7 @@ export function createViewRenderer(): ViewRenderer {
       if (!state.showProcesses) {
         // Full-height Chart + Die/Radar without Processes
         const [chartCard, dieCard] = split2(workspace, "columns", -5, -3, 1)
-        drawMainChartPixels(frame, chartCard, state, smoothedCores, palette)
+        drawMainChartPixels(frame, chartCard, state, palette)
         drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
         surface.flush(frame, frame.rect)
         overlay.flush(frame, surface)
@@ -2021,7 +2074,7 @@ export function createViewRenderer(): ViewRenderer {
       const [midBand, procCard] = split2(workspace, "rows", topH, -1, 1)
       const [chartCard, dieCard] = split2(midBand, "columns", -5, -3, 1)
 
-      drawMainChartPixels(frame, chartCard, state, smoothedCores, palette)
+      drawMainChartPixels(frame, chartCard, state, palette)
       drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
       surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
 
@@ -2047,7 +2100,7 @@ export function createViewRenderer(): ViewRenderer {
       const [chartCard, dieCard] = split2(midBand, "columns", -5, -3, 2)
 
       const kpiValues = drawKpiRowPixels(frame, kpiRects, state, palette)
-      drawMainChartPixels(frame, chartCard, state, smoothedCores, palette)
+      drawMainChartPixels(frame, chartCard, state, palette)
       drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
 
       surface.flush(frame, frame.rect)
@@ -2070,7 +2123,7 @@ export function createViewRenderer(): ViewRenderer {
 
     // Pass 1: Render entire pixel framebuffer + 2x4 Braille overlay
     const kpiValues = drawKpiRowPixels(frame, kpiRects, state, palette)
-    drawMainChartPixels(frame, chartCard, state, smoothedCores, palette)
+    drawMainChartPixels(frame, chartCard, state, palette)
     drawDieCardPixels(frame, dieCard, state, smoothedCores, palette)
     surface.card(procCard, palette, state.modal === "none" ? palette.accentHex : undefined)
 

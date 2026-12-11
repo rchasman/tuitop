@@ -1,8 +1,8 @@
 export type SortKey = "cpu" | "mem" | "pid" | "name" | "time"
 export type SortDir = "desc" | "asc"
-export type ChartMode = "iso" | "cpu" | "net" | "mem" | "ridge"
+export type ChartMode = "cpu" | "net" | "mem" | "ridge" | "audio" | "iso"
 export type RightPanelMode = "die" | "radar"
-export type WallStyle = "aurora" | "ridge"
+export type WallStyle = "aurora" | "ridge" | "audio"
 
 export interface CpuCoreSample {
   readonly id: number
@@ -113,6 +113,7 @@ export interface AppState {
   readonly chartMode: ChartMode
   readonly rightPanelMode: RightPanelMode
   readonly showProcesses: boolean
+  readonly audioSim: boolean
   readonly wallMode: boolean
   readonly wallStyle: WallStyle
   readonly filter: string

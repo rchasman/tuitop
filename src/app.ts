@@ -1,4 +1,5 @@
 import { type AppOptions, type Frame, type Key, matchesShortcut, runApp, type TerminalOutput } from "tui"
+import { createAudioTapClient } from "./audio.ts"
 import { createDemoSource, createLiveSource, type SystemSource } from "./collector.ts"
 import {
   adjustInterval,
@@ -13,6 +14,7 @@ import {
   setPendingSignal,
   setSort,
   setStatus,
+  toggleAudioSim,
   toggleGroupByApp,
   toggleProcesses,
   toggleRightPanelMode,
@@ -89,6 +91,7 @@ export interface Controller {
   readonly getState: () => AppState
   readonly setState: (next: AppState) => void
   readonly ingest: (snapshot: SystemSnapshot) => void
+  readonly stop: () => void
   readonly appOptions: () => Pick<AppOptions, "view" | "keys" | "theme" | "mouse">
 }
 
@@ -98,15 +101,23 @@ export function createController(
   onIntervalChanged?: (intervalMs: number) => void,
 ): Controller {
   let state = initial
-  const renderer = createViewRenderer()
+  const audioClient = createAudioTapClient()
+  const renderer = createViewRenderer(audioClient)
+
+  const syncAudioTap = (next: AppState) => {
+    const wantsAudio = next.chartMode === "audio" || (next.wallMode && next.wallStyle === "audio")
+    audioClient.setWanted(wantsAudio, next.audioSim)
+  }
 
   const update = (next: AppState) => {
     const prevInterval = state.intervalMs
     state = next
+    syncAudioTap(next)
     if (onIntervalChanged && next.intervalMs !== prevInterval) {
       onIntervalChanged(next.intervalMs)
     }
   }
+  syncAudioTap(initial)
 
   const callbacks: ViewCallbacks = {
     onHighlightProcess: (rowId) => {
@@ -204,6 +215,10 @@ export function createController(
         update(toggleWallStyle(state))
         return true
       }
+      if (key.name === "char" && key.text === "a") {
+        update(toggleAudioSim(state))
+        return true
+      }
       if (key.name === "char" && (key.text === "q" || key.text === "Q")) {
         onQuit()
         return true
@@ -251,23 +266,31 @@ export function createController(
       return true
     }
     if (ch === "1") {
-      update(setChartMode(state, "iso"))
-      return true
-    }
-    if (ch === "2") {
       update(setChartMode(state, "cpu"))
       return true
     }
-    if (ch === "3") {
+    if (ch === "2") {
       update(setChartMode(state, "net"))
       return true
     }
-    if (ch === "4") {
+    if (ch === "3") {
       update(setChartMode(state, "mem"))
       return true
     }
-    if (ch === "5") {
+    if (ch === "4") {
       update(setChartMode(state, "ridge"))
+      return true
+    }
+    if (ch === "5") {
+      update(setChartMode(state, "audio"))
+      return true
+    }
+    if (ch === "6") {
+      update(setChartMode(state, "iso"))
+      return true
+    }
+    if (ch === "a") {
+      update(toggleAudioSim(state))
       return true
     }
     if (ch === "d") {
@@ -360,6 +383,9 @@ export function createController(
     },
     ingest: (snapshot) => {
       update(applySnapshot(state, snapshot))
+    },
+    stop: () => {
+      audioClient.stop()
     },
     appOptions: () => ({
       mouse: true,
@@ -540,6 +566,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   startTimer(initialState.intervalMs)
   const code = await appHandle.done()
   stopTimer()
+  controller.stop()
   resizeOutput.stop()
   process.exit(code)
 }

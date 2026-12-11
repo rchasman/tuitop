@@ -78,9 +78,10 @@ export function createInitialState(
     history,
     sortKey: "cpu",
     sortDir: "desc",
-    chartMode: "iso",
+    chartMode: "cpu",
     rightPanelMode: "die",
     showProcesses: options.showProcesses ?? false,
+    audioSim: options.demoMode,
     wallMode: false,
     wallStyle: "aurora",
     filter: "",
@@ -290,6 +291,9 @@ function chartModeTitle(mode: ChartMode): string {
   if (mode === "iso") {
     return "3D Isometric Topology"
   }
+  if (mode === "audio") {
+    return "Live Audio Waveform"
+  }
   if (mode === "net") {
     return "Network I/O"
   }
@@ -346,12 +350,30 @@ export function toggleWallMode(state: AppState): AppState {
   }
 }
 
+export function toggleAudioSim(state: AppState): AppState {
+  const nextSim = !state.audioSim
+  return {
+    ...state,
+    audioSim: nextSim,
+    statusMessage: nextSim ? "Audio source: Synth Demo" : "Audio source: Live System Audio",
+    statusKind: "info",
+  }
+}
+
 export function toggleWallStyle(state: AppState): AppState {
-  const nextStyle = state.wallStyle === "aurora" ? "ridge" : "aurora"
+  let nextStyle: AppState["wallStyle"] = "aurora"
+  let label = "Wall: Aurora Shader"
+  if (state.wallStyle === "aurora") {
+    nextStyle = "ridge"
+    label = "Wall: 3D Braille Ridgeline"
+  } else if (state.wallStyle === "ridge") {
+    nextStyle = "audio"
+    label = "Wall: Live Audio Waveform"
+  }
   return {
     ...state,
     wallStyle: nextStyle,
-    statusMessage: nextStyle === "ridge" ? "Wall: 3D Braille Ridgeline" : "Wall: Aurora Shader",
+    statusMessage: label,
     statusKind: "info",
   }
 }
