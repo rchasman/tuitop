@@ -77,17 +77,60 @@ describe("tuitop UI integration", () => {
     assert.match(app.screen().join("\n"), /Silicon Die/)
   })
 
-  it("switches to compact layout at 80x24 and guards tiny viewports", () => {
+  it("adapts cleanly across wide, medium (96x24), compact (80x24), and tiny viewports", () => {
     const ctrl = createController(buildDemoState(), () => {})
-    const app = createTestApp({ columns: 80, rows: 24, ...ctrl.appOptions() })
+    const app = createTestApp({ columns: 136, rows: 38, ...ctrl.appOptions() })
+    assert.match(app.screen().join("\n"), /Storage/)
+    assert.match(app.screen().join("\n"), /Silicon Die/)
+    assert.match(app.screen().join("\n"), /Processes · 11/)
+
+    app.resize(96, 24)
+    const medium = app.screen().join("\n")
+    assert.match(medium, /CPU Telemetry/)
+    assert.match(medium, /Silicon Die/)
+    assert.match(medium, /Processes · 11/)
+    assert.match(medium, /scriptc/)
+
+    app.resize(80, 24)
     const compact = app.screen().join("\n")
     assert.match(compact, /CPU ·/)
     assert.match(compact, /MEM /)
-    assert.match(compact, /Processes ·/)
+    assert.match(compact, /Processes · 11/)
 
     app.resize(30, 10)
     const tiny = app.screen().join("\n")
     assert.match(tiny, /needs at least 40x12/)
+  })
+
+  it("keeps ambient wall shader smooth without phase jumps when CPU ticks sharply", () => {
+    const base = buildDemoState()
+    const ctrl = createController(base, () => {})
+    const app = createTestApp({ columns: 80, rows: 24, ...ctrl.appOptions() })
+    app.press("w")
+    app.advance(1000)
+
+    const beforeCell = app.cell(20, 10)
+    const spikeSnap = {
+      ...base.snapshot,
+      cpu: { ...base.snapshot.cpu, total: 0.98, user: 0.8, sys: 0.18, idle: 0.02 },
+    }
+    ctrl.ingest(spikeSnap)
+    app.advance(33)
+    const afterCell = app.cell(20, 10)
+
+    // With continuous phase integration + 1100ms smoothing, one 33ms frame after a CPU jump must
+    // shift pixel RGB smoothly rather than teleporting across the palette.
+    const parse = (c: unknown): readonly [number, number, number] => {
+      if (typeof c === "string" && c.startsWith("#") && c.length === 7) {
+        const n = Number.parseInt(c.slice(1), 16)
+        return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+      }
+      return [0, 0, 0]
+    }
+    const [r0, g0, b0] = parse(beforeCell.fg)
+    const [r1, g1, b1] = parse(afterCell.fg)
+    const maxChannelDelta = Math.max(Math.abs(r1 - r0), Math.abs(g1 - g0), Math.abs(b1 - b0))
+    assert.ok(maxChannelDelta < 35, `expected smooth frame delta < 35, got ${maxChannelDelta}`)
   })
 
   it("filters processes interactively with / and clears with Escape", () => {
