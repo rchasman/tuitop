@@ -1,0 +1,318 @@
+import { clamp } from "./format.ts"
+import { PALETTES } from "./themes.ts"
+import type {
+  ActiveModal,
+  AppState,
+  HistoryBuffers,
+  ProcessInfo,
+  SignalChoice,
+  SortDir,
+  SortKey,
+  SystemSnapshot,
+} from "./types.ts"
+
+const MAX_HISTORY = 240
+const SORT_ORDER: readonly SortKey[] = ["cpu", "mem", "pid", "name", "time"]
+const MIN_INTERVAL_MS = 500
+const MAX_INTERVAL_MS = 5000
+const INTERVAL_STEP_MS = 500
+
+function pushRing(list: readonly number[], value: number): readonly number[] {
+  const next = [...list, value]
+  if (next.length > MAX_HISTORY) {
+    return next.slice(next.length - MAX_HISTORY)
+  }
+  return next
+}
+
+export function createInitialState(
+  snapshot: SystemSnapshot,
+  options: {
+    readonly intervalMs: number
+    readonly themeIndex: number
+    readonly demoMode: boolean
+  },
+): AppState {
+  const memRatio =
+    snapshot.memory.totalBytes > 0
+      ? clamp(snapshot.memory.usedBytes / snapshot.memory.totalBytes, 0, 1)
+      : 0
+
+  const history: HistoryBuffers = {
+    cpu: [snapshot.cpu.total],
+    mem: [memRatio],
+    netRx: [snapshot.network.rxBytesPerSec],
+    netTx: [snapshot.network.txBytesPerSec],
+  }
+
+  const initial: AppState = {
+    snapshot,
+    history,
+    sortKey: "cpu",
+    sortDir: "desc",
+    filter: "",
+    filterActive: false,
+    groupByApp: false,
+    selectedId: "",
+    paused: false,
+    intervalMs: clamp(options.intervalMs, MIN_INTERVAL_MS, MAX_INTERVAL_MS),
+    themeIndex: options.themeIndex,
+    modal: "none",
+    pendingSignal: "SIGTERM",
+    statusMessage: options.demoMode ? "Demo mode active" : "",
+    statusKind: "info",
+    demoMode: options.demoMode,
+    sampleCount: 1,
+  }
+
+  const rows = selectVisibleProcesses(initial)
+  return {
+    ...initial,
+    selectedId: rows[0] ? processRowId(rows[0], false) : "",
+  }
+}
+
+export function processRowId(proc: ProcessInfo, groupByApp: boolean): string {
+  return groupByApp ? `app:${proc.appGroup}` : `pid:${proc.pid}`
+}
+
+export function groupProcessesByApp(processes: readonly ProcessInfo[]): readonly ProcessInfo[] {
+  const grouped = processes.reduce<Map<string, ProcessInfo>>((acc, proc) => {
+    const existing = acc.get(proc.appGroup)
+    if (!existing) {
+      acc.set(proc.appGroup, {
+        pid: proc.pid,
+        ppid: proc.ppid,
+        cpu: proc.cpu,
+        mem: proc.mem,
+        rssBytes: proc.rssBytes,
+        elapsed: proc.elapsed,
+        elapsedSeconds: proc.elapsedSeconds,
+        state: proc.state,
+        user: proc.user,
+        name: proc.appGroup,
+        command: proc.command,
+        appGroup: proc.appGroup,
+        processCount: 1,
+      })
+      return acc
+    }
+    const lead = proc.rssBytes > existing.rssBytes ? proc : existing
+    acc.set(proc.appGroup, {
+      pid: lead.pid,
+      ppid: lead.ppid,
+      cpu: Number((existing.cpu + proc.cpu).toFixed(1)),
+      mem: Number((existing.mem + proc.mem).toFixed(1)),
+      rssBytes: existing.rssBytes + proc.rssBytes,
+      elapsed: lead.elapsed,
+      elapsedSeconds: lead.elapsedSeconds,
+      state: lead.state,
+      user: lead.user,
+      name: proc.appGroup,
+      command: lead.command,
+      appGroup: proc.appGroup,
+      processCount: existing.processCount + 1,
+    })
+    return acc
+  }, new Map<string, ProcessInfo>())
+
+  return Array.from(grouped.values())
+}
+
+function compareProcesses(a: ProcessInfo, b: ProcessInfo, key: SortKey, dir: SortDir): number {
+  let cmp = 0
+  if (key === "cpu") {
+    cmp = a.cpu - b.cpu
+  } else if (key === "mem") {
+    cmp = a.rssBytes - b.rssBytes
+  } else if (key === "pid") {
+    cmp = a.pid - b.pid
+  } else if (key === "name") {
+    cmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase())
+  } else {
+    cmp = a.elapsedSeconds - b.elapsedSeconds
+  }
+  if (cmp === 0) {
+    cmp = a.pid - b.pid
+  }
+  return dir === "asc" ? cmp : -cmp
+}
+
+export function selectVisibleProcesses(state: AppState): readonly ProcessInfo[] {
+  const base = state.groupByApp
+    ? groupProcessesByApp(state.snapshot.processes)
+    : state.snapshot.processes
+
+  const needle = state.filter.trim().toLowerCase()
+  const filtered =
+    needle.length === 0
+      ? base
+      : base.filter(
+          (p) =>
+            p.name.toLowerCase().includes(needle) ||
+            p.appGroup.toLowerCase().includes(needle) ||
+            p.user.toLowerCase().includes(needle) ||
+            p.command.toLowerCase().includes(needle) ||
+            String(p.pid).includes(needle),
+        )
+
+  return [...filtered].sort((a, b) => compareProcesses(a, b, state.sortKey, state.sortDir))
+}
+
+export function findSelectedProcess(
+  state: AppState,
+  visible?: readonly ProcessInfo[],
+): ProcessInfo | null {
+  const rows = visible ?? selectVisibleProcesses(state)
+  if (rows.length === 0) {
+    return null
+  }
+  const match = rows.find((p) => processRowId(p, state.groupByApp) === state.selectedId)
+  return match ?? rows[0] ?? null
+}
+
+function resolveSelectedId(
+  currentId: string,
+  rows: readonly ProcessInfo[],
+  groupByApp: boolean,
+): string {
+  const first = rows[0]
+  if (!first) {
+    return ""
+  }
+  const stillExists = rows.some((p) => processRowId(p, groupByApp) === currentId)
+  if (stillExists) {
+    return currentId
+  }
+  return processRowId(first, groupByApp)
+}
+
+export function applySnapshot(state: AppState, snapshot: SystemSnapshot): AppState {
+  if (state.paused) {
+    return state
+  }
+  const memRatio =
+    snapshot.memory.totalBytes > 0
+      ? clamp(snapshot.memory.usedBytes / snapshot.memory.totalBytes, 0, 1)
+      : 0
+
+  const next: AppState = {
+    ...state,
+    snapshot,
+    history: {
+      cpu: pushRing(state.history.cpu, snapshot.cpu.total),
+      mem: pushRing(state.history.mem, memRatio),
+      netRx: pushRing(state.history.netRx, snapshot.network.rxBytesPerSec),
+      netTx: pushRing(state.history.netTx, snapshot.network.txBytesPerSec),
+    },
+    sampleCount: state.sampleCount + 1,
+  }
+
+  const rows = selectVisibleProcesses(next)
+  return {
+    ...next,
+    selectedId: resolveSelectedId(next.selectedId, rows, next.groupByApp),
+  }
+}
+
+export function setSort(state: AppState, key: SortKey): AppState {
+  if (state.sortKey === key) {
+    return {
+      ...state,
+      sortDir: state.sortDir === "desc" ? "asc" : "desc",
+    }
+  }
+  const defaultDir: SortDir = key === "name" || key === "pid" ? "asc" : "desc"
+  return {
+    ...state,
+    sortKey: key,
+    sortDir: defaultDir,
+  }
+}
+
+export function cycleSort(state: AppState): AppState {
+  const idx = SORT_ORDER.indexOf(state.sortKey)
+  const nextKey = SORT_ORDER[(idx + 1) % SORT_ORDER.length] ?? "cpu"
+  const defaultDir: SortDir = nextKey === "name" || nextKey === "pid" ? "asc" : "desc"
+  return {
+    ...state,
+    sortKey: nextKey,
+    sortDir: defaultDir,
+  }
+}
+
+export function toggleSortDir(state: AppState): AppState {
+  return {
+    ...state,
+    sortDir: state.sortDir === "desc" ? "asc" : "desc",
+  }
+}
+
+export function setFilter(state: AppState, filter: string): AppState {
+  const next: AppState = { ...state, filter }
+  const rows = selectVisibleProcesses(next)
+  return {
+    ...next,
+    selectedId: resolveSelectedId(next.selectedId, rows, next.groupByApp),
+  }
+}
+
+export function toggleGroupByApp(state: AppState): AppState {
+  const nextGroup = !state.groupByApp
+  const next: AppState = {
+    ...state,
+    groupByApp: nextGroup,
+    statusMessage: nextGroup ? "Grouped processes by application" : "Showing individual processes",
+    statusKind: "info",
+  }
+  const rows = selectVisibleProcesses(next)
+  return {
+    ...next,
+    selectedId: rows[0] ? processRowId(rows[0], nextGroup) : "",
+  }
+}
+
+export function cycleTheme(state: AppState): AppState {
+  const nextIndex = (state.themeIndex + 1) % PALETTES.length
+  const nextPalette = PALETTES[nextIndex]
+  return {
+    ...state,
+    themeIndex: nextIndex,
+    statusMessage: `Theme: ${nextPalette ? nextPalette.name : "Obsidian"}`,
+    statusKind: "info",
+  }
+}
+
+export function adjustInterval(state: AppState, deltaSign: 1 | -1): AppState {
+  const nextMs = clamp(
+    state.intervalMs + deltaSign * INTERVAL_STEP_MS,
+    MIN_INTERVAL_MS,
+    MAX_INTERVAL_MS,
+  )
+  return {
+    ...state,
+    intervalMs: nextMs,
+    statusMessage: `Refresh interval: ${(nextMs / 1000).toFixed(1)}s`,
+    statusKind: "info",
+  }
+}
+
+export function setModal(state: AppState, modal: ActiveModal): AppState {
+  return { ...state, modal }
+}
+
+export function setPendingSignal(state: AppState, signal: SignalChoice): AppState {
+  return { ...state, pendingSignal: signal }
+}
+
+export function setStatus(
+  state: AppState,
+  message: string,
+  kind: "info" | "success" | "error",
+): AppState {
+  return {
+    ...state,
+    statusMessage: message,
+    statusKind: kind,
+  }
+}
