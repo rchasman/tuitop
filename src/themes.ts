@@ -2,19 +2,29 @@ import { type Color, defaultTheme, type StyleInput, type Theme } from "tui"
 
 export interface Palette {
   readonly name: string
+  readonly isLight: boolean
   readonly bg: Color
   readonly panel: Color
+  readonly raised: Color
   readonly overlay: Color
   readonly bgHex: number
   readonly panelHex: number
+  readonly raisedHex: number
   readonly overlayHex: number
+  readonly sheenHex: number
   readonly gridHex: number
   readonly fg: Color
+  readonly fgHex: number
+  readonly whiteHex: number
   readonly muted: Color
+  readonly mutedHex: number
+  readonly faint: Color
+  readonly faintHex: number
   readonly subtle: Color
   readonly border: Color
   readonly focusBorder: Color
   readonly accent: Color
+  readonly accentHex: number
   readonly accentBg: Color
   readonly accentFg: Color
   readonly rowSelectedBg: Color
@@ -25,36 +35,54 @@ export interface Palette {
   readonly lowHex: number
   readonly midHex: number
   readonly highHex: number
+  readonly cyanHex: number
+  readonly violetHex: number
   readonly memApp: Color
+  readonly memAppHex: number
   readonly memWired: Color
+  readonly memWiredHex: number
   readonly memCompressed: Color
+  readonly memCompressedHex: number
   readonly memCached: Color
+  readonly memCachedHex: number
   readonly netRx: Color
   readonly netTx: Color
   readonly netRxHex: number
   readonly netTxHex: number
   readonly disk: Color
+  readonly diskHex: number
   readonly surfaceBg: StyleInput
   readonly surfacePanel: StyleInput
+  readonly surfaceRaised: StyleInput
   readonly surfaceOverlay: StyleInput
   readonly theme: Theme
 }
 
 interface PaletteSpec {
   readonly name: string
+  readonly isLight: boolean
   readonly bg: Color
   readonly bgHex: number
   readonly panel: Color
   readonly panelHex: number
+  readonly raised: Color
+  readonly raisedHex: number
   readonly overlay: Color
   readonly overlayHex: number
+  readonly sheenHex: number
   readonly gridHex: number
   readonly fg: Color
+  readonly fgHex: number
+  readonly whiteHex: number
   readonly muted: Color
+  readonly mutedHex: number
+  readonly faint: Color
+  readonly faintHex: number
   readonly subtle: Color
   readonly border: Color
   readonly focusBorder: Color
   readonly accent: Color
+  readonly accentHex: number
   readonly accentBg: Color
   readonly accentFg: Color
   readonly rowSelectedBg: Color
@@ -65,20 +93,28 @@ interface PaletteSpec {
   readonly lowHex: number
   readonly midHex: number
   readonly highHex: number
+  readonly cyanHex: number
+  readonly violetHex: number
   readonly memApp: Color
+  readonly memAppHex: number
   readonly memWired: Color
+  readonly memWiredHex: number
   readonly memCompressed: Color
+  readonly memCompressedHex: number
   readonly memCached: Color
+  readonly memCachedHex: number
   readonly netRx: Color
   readonly netTx: Color
   readonly netRxHex: number
   readonly netTxHex: number
   readonly disk: Color
+  readonly diskHex: number
 }
 
 function makePalette(spec: PaletteSpec): Palette {
   const surfaceBg: StyleInput = { bg: spec.bg, fg: spec.fg }
   const surfacePanel: StyleInput = { bg: spec.panel, fg: spec.fg }
+  const surfaceRaised: StyleInput = { bg: spec.raised, fg: spec.fg }
   const surfaceOverlay: StyleInput = { bg: spec.overlay, fg: spec.fg }
 
   const theme: Theme = {
@@ -105,6 +141,7 @@ function makePalette(spec: PaletteSpec): Palette {
     ...spec,
     surfaceBg,
     surfacePanel,
+    surfaceRaised,
     surfaceOverlay,
     theme,
   }
@@ -112,60 +149,87 @@ function makePalette(spec: PaletteSpec): Palette {
 
 const OBSIDIAN_PALETTE: Palette = makePalette({
   name: "Obsidian",
-  bg: "#090c10",
-  bgHex: 0x090c10,
-  panel: "#11161d",
-  panelHex: 0x11161d,
-  overlay: "#1b222c",
-  overlayHex: 0x1b222c,
-  gridHex: 0x222c38,
-  fg: "#e6edf3",
-  muted: "#7d8896",
-  subtle: "#343f4d",
-  border: "#26303d",
-  focusBorder: "#58a6ff",
-  accent: "#58a6ff",
-  accentBg: "#1b3a5c",
-  accentFg: "#e6edf3",
-  rowSelectedBg: "#1d3550",
+  isLight: false,
+  bg: "#000000",
+  bgHex: 0x000000,
+  panel: "#0b0d12",
+  panelHex: 0x0b0d12,
+  raised: "#181d27",
+  raisedHex: 0x181d27,
+  overlay: "#151a24",
+  overlayHex: 0x151a24,
+  sheenHex: 0x1f2636,
+  gridHex: 0x191f2b,
+  fg: "#ededed",
+  fgHex: 0xededed,
+  whiteHex: 0xffffff,
+  muted: "#95a0b3",
+  mutedHex: 0x95a0b3,
+  faint: "#586275",
+  faintHex: 0x586275,
+  subtle: "#262f40",
+  border: "#1f2735",
+  focusBorder: "#52a8ff",
+  accent: "#52a8ff",
+  accentHex: 0x52a8ff,
+  accentBg: "#122a45",
+  accentFg: "#e6f2ff",
+  rowSelectedBg: "#172b45",
   rowSelectedFg: "#ffffff",
-  low: "#3ecf8e",
-  mid: "#e6a73c",
-  high: "#f05d67",
-  lowHex: 0x3ecf8e,
-  midHex: 0xe6a73c,
-  highHex: 0xf05d67,
-  memApp: "#3ecf8e",
-  memWired: "#e6a73c",
+  low: "#3dd68c",
+  mid: "#ffb224",
+  high: "#ff5c6c",
+  lowHex: 0x3dd68c,
+  midHex: 0xffb224,
+  highHex: 0xff5c6c,
+  cyanHex: 0x0ac7b4,
+  violetHex: 0xa78bfa,
+  memApp: "#3dd68c",
+  memAppHex: 0x3dd68c,
+  memWired: "#ffb224",
+  memWiredHex: 0xffb224,
   memCompressed: "#a78bfa",
-  memCached: "#58a6ff",
-  netRx: "#38bdf8",
+  memCompressedHex: 0xa78bfa,
+  memCached: "#52a8ff",
+  memCachedHex: 0x52a8ff,
+  netRx: "#0ac7b4",
   netTx: "#a78bfa",
-  netRxHex: 0x38bdf8,
+  netRxHex: 0x0ac7b4,
   netTxHex: 0xa78bfa,
-  disk: "#2dd4bf",
+  disk: "#52a8ff",
+  diskHex: 0x52a8ff,
 })
 
 export const PALETTES: readonly Palette[] = [
   OBSIDIAN_PALETTE,
   makePalette({
     name: "Tokyo Night",
-    bg: "#13141f",
-    bgHex: 0x13141f,
-    panel: "#1a1c2b",
-    panelHex: 0x1a1c2b,
-    overlay: "#24283b",
-    overlayHex: 0x24283b,
-    gridHex: 0x292e42,
-    fg: "#c0caf5",
-    muted: "#737aa2",
-    subtle: "#3b4261",
-    border: "#2f354d",
+    isLight: false,
+    bg: "#0c0e17",
+    bgHex: 0x0c0e17,
+    panel: "#151828",
+    panelHex: 0x151828,
+    raised: "#222740",
+    raisedHex: 0x222740,
+    overlay: "#1e2236",
+    overlayHex: 0x1e2236,
+    sheenHex: 0x2b3152,
+    gridHex: 0x22273e,
+    fg: "#c8d3f5",
+    fgHex: 0xc8d3f5,
+    whiteHex: 0xffffff,
+    muted: "#828bb8",
+    mutedHex: 0x828bb8,
+    faint: "#545c7e",
+    faintHex: 0x545c7e,
+    subtle: "#2f3554",
+    border: "#282e4a",
     focusBorder: "#7aa2f7",
     accent: "#7aa2f7",
-    accentBg: "#283457",
-    accentFg: "#e0e7ff",
-    rowSelectedBg: "#2b3659",
+    accentHex: 0x7aa2f7,
+    accentBg: "#243159",
+    accentFg: "#e6eeff",
+    rowSelectedBg: "#283457",
     rowSelectedFg: "#ffffff",
     low: "#9ece6a",
     mid: "#e0af68",
@@ -173,34 +237,51 @@ export const PALETTES: readonly Palette[] = [
     lowHex: 0x9ece6a,
     midHex: 0xe0af68,
     highHex: 0xf7768e,
+    cyanHex: 0x7dcfff,
+    violetHex: 0xbb9af7,
     memApp: "#9ece6a",
+    memAppHex: 0x9ece6a,
     memWired: "#e0af68",
+    memWiredHex: 0xe0af68,
     memCompressed: "#bb9af7",
+    memCompressedHex: 0xbb9af7,
     memCached: "#7dcfff",
+    memCachedHex: 0x7dcfff,
     netRx: "#7dcfff",
     netTx: "#bb9af7",
     netRxHex: 0x7dcfff,
     netTxHex: 0xbb9af7,
     disk: "#73daca",
+    diskHex: 0x73daca,
   }),
   makePalette({
     name: "Nord",
-    bg: "#242933",
-    bgHex: 0x242933,
-    panel: "#2e3440",
-    panelHex: 0x2e3440,
-    overlay: "#3b4252",
-    overlayHex: 0x3b4252,
-    gridHex: 0x434c5e,
+    isLight: false,
+    bg: "#1b2029",
+    bgHex: 0x1b2029,
+    panel: "#252b37",
+    panelHex: 0x252b37,
+    raised: "#353d4f",
+    raisedHex: 0x353d4f,
+    overlay: "#2e3545",
+    overlayHex: 0x2e3545,
+    sheenHex: 0x414b61,
+    gridHex: 0x333b4d,
     fg: "#eceff4",
-    muted: "#8f9bb0",
-    subtle: "#4c566a",
-    border: "#434c5e",
+    fgHex: 0xeceff4,
+    whiteHex: 0xffffff,
+    muted: "#95a3ba",
+    mutedHex: 0x95a3ba,
+    faint: "#637089",
+    faintHex: 0x637089,
+    subtle: "#3e475c",
+    border: "#384052",
     focusBorder: "#88c0d0",
     accent: "#88c0d0",
-    accentBg: "#3b5263",
+    accentHex: 0x88c0d0,
+    accentBg: "#2e4657",
     accentFg: "#eceff4",
-    rowSelectedBg: "#3b5263",
+    rowSelectedBg: "#334b5c",
     rowSelectedFg: "#ffffff",
     low: "#a3be8c",
     mid: "#ebcb8b",
@@ -208,50 +289,74 @@ export const PALETTES: readonly Palette[] = [
     lowHex: 0xa3be8c,
     midHex: 0xebcb8b,
     highHex: 0xbf616a,
+    cyanHex: 0x88c0d0,
+    violetHex: 0xb48ead,
     memApp: "#a3be8c",
+    memAppHex: 0xa3be8c,
     memWired: "#ebcb8b",
+    memWiredHex: 0xebcb8b,
     memCompressed: "#b48ead",
+    memCompressedHex: 0xb48ead,
     memCached: "#81a1c1",
+    memCachedHex: 0x81a1c1,
     netRx: "#88c0d0",
     netTx: "#b48ead",
     netRxHex: 0x88c0d0,
     netTxHex: 0xb48ead,
     disk: "#8fbcbb",
+    diskHex: 0x8fbcbb,
   }),
   makePalette({
     name: "Daylight",
-    bg: "#f3f5f8",
-    bgHex: 0xf3f5f8,
+    isLight: true,
+    bg: "#e9edf3",
+    bgHex: 0xe9edf3,
     panel: "#ffffff",
     panelHex: 0xffffff,
-    overlay: "#e8edf3",
-    overlayHex: 0xe8edf3,
-    gridHex: 0xd9e1ea,
-    fg: "#17202b",
-    muted: "#5b6878",
-    subtle: "#cbd5e1",
-    border: "#cfd8e3",
+    raised: "#eef2f7",
+    raisedHex: 0xeef2f7,
+    overlay: "#f7f9fc",
+    overlayHex: 0xf7f9fc,
+    sheenHex: 0xdce4ee,
+    gridHex: 0xe2e8f0,
+    fg: "#111827",
+    fgHex: 0x111827,
+    whiteHex: 0x0f172a,
+    muted: "#5b6778",
+    mutedHex: 0x5b6778,
+    faint: "#94a3b8",
+    faintHex: 0x94a3b8,
+    subtle: "#d7e0ea",
+    border: "#d0d9e4",
     focusBorder: "#0969da",
     accent: "#0969da",
+    accentHex: 0x0969da,
     accentBg: "#dbeafe",
     accentFg: "#0f294a",
     rowSelectedBg: "#dbeafe",
     rowSelectedFg: "#0f172a",
     low: "#1a7f37",
-    mid: "#9a6700",
+    mid: "#b45309",
     high: "#cf222e",
     lowHex: 0x1a7f37,
-    midHex: 0x9a6700,
+    midHex: 0xb45309,
     highHex: 0xcf222e,
+    cyanHex: 0x0e7490,
+    violetHex: 0x7c3aed,
     memApp: "#1a7f37",
-    memWired: "#9a6700",
-    memCompressed: "#8250df",
+    memAppHex: 0x1a7f37,
+    memWired: "#b45309",
+    memWiredHex: 0xb45309,
+    memCompressed: "#7c3aed",
+    memCompressedHex: 0x7c3aed,
     memCached: "#0969da",
-    netRx: "#0969da",
-    netTx: "#8250df",
-    netRxHex: 0x0969da,
-    netTxHex: 0x8250df,
-    disk: "#0e7490",
+    memCachedHex: 0x0969da,
+    netRx: "#0e7490",
+    netTx: "#7c3aed",
+    netRxHex: 0x0e7490,
+    netTxHex: 0x7c3aed,
+    disk: "#0969da",
+    diskHex: 0x0969da,
   }),
 ]
 
@@ -278,24 +383,40 @@ export function loadColor(ratio: number, palette: Palette): Color {
   return palette.low
 }
 
-function interpolateHex(a: number, b: number, t: number): number {
-  const clamped = Math.max(0, Math.min(1, t))
-  const ar = (a >> 16) & 0xff
-  const ag = (a >> 8) & 0xff
-  const ab = a & 0xff
-  const br = (b >> 16) & 0xff
-  const bg = (b >> 8) & 0xff
-  const bb = b & 0xff
-  const r = Math.round(ar + (br - ar) * clamped)
-  const g = Math.round(ag + (bg - ag) * clamped)
-  const bl = Math.round(ab + (bb - ab) * clamped)
-  return (r << 16) | (g << 8) | bl
+export function loadHex(ratio: number, palette: Palette): number {
+  if (ratio >= 0.8) {
+    return palette.highHex
+  }
+  if (ratio >= 0.5) {
+    return palette.midHex
+  }
+  return palette.lowHex
 }
 
-export function gradientLoadHex(ratio: number, palette: Palette): number {
+export function mixHex(from: number, to: number, share: number): number {
+  const s = share <= 0 ? 0 : share >= 1 ? 1 : share
+  const r = (from >> 16) & 255
+  const g = (from >> 8) & 255
+  const b = from & 255
+  return (
+    (Math.round(r + (((to >> 16) & 255) - r) * s) << 16) |
+    (Math.round(g + (((to >> 8) & 255) - g) * s) << 8) |
+    Math.round(b + ((to & 255) - b) * s)
+  )
+}
+
+/** Smooth 4-stop thermal color ramp for silicon die cores (cool indigo -> cyan -> emerald -> amber -> plasma red). */
+export function thermalCoreHex(ratio: number, palette: Palette): number {
   const r = Math.max(0, Math.min(1, ratio))
-  if (r <= 0.5) {
-    return interpolateHex(palette.lowHex, palette.midHex, r / 0.5)
+  const idleBase = palette.isLight ? 0xcbd5e1 : mixHex(palette.panelHex, palette.accentHex, 0.22)
+  if (r < 0.28) {
+    return mixHex(idleBase, palette.cyanHex, r / 0.28)
   }
-  return interpolateHex(palette.midHex, palette.highHex, (r - 0.5) / 0.5)
+  if (r < 0.58) {
+    return mixHex(palette.cyanHex, palette.lowHex, (r - 0.28) / 0.3)
+  }
+  if (r < 0.82) {
+    return mixHex(palette.lowHex, palette.midHex, (r - 0.58) / 0.24)
+  }
+  return mixHex(palette.midHex, palette.highHex, (r - 0.82) / 0.18)
 }
