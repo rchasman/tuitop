@@ -2,6 +2,22 @@
 
 A native pixel-rendered, isometric 3D, and Braille-composited terminal system monitor built in TypeScript with [Vercel Labs `tui`](https://github.com/vercel-labs/tui) and compiled to a standalone ~2.5 MB executable with [`scriptc`](https://github.com/vercel-labs/scriptc).
 
+![tuitop 3D Isometric System Topology and Hex Silicon Die](assets/iso-topology.png)
+
+## Screenshots
+
+| CPU Braille Spline & Hex Silicon Die (`1:CPU`) | 3D Braille Ridgeline & Polar Radar (`4:RIDGE` + `d`) |
+| --- | --- |
+| ![CPU Braille Spline and Hex Silicon Die](assets/cpu-silicon.png) | ![3D Braille Ridgeline and Braille Polar Radar](assets/ridge-radar.png) |
+
+| Live Audio Oscilloscope & 32-Band Spectrum (`5:AUDIO`) | Network Spline & Processes Panel (`2:NET` + `v`, Tokyo Night) |
+| --- | --- |
+| ![Live Audio Oscilloscope and 32-Band Spectrum](assets/audio-spectrum.png) | ![Network Spline and Processes Panel in Tokyo Night theme](assets/processes-tokyo-night.png) |
+
+| Ambient Telemetry Wall (`w`) | Daylight Theme (`--theme daylight`) |
+| --- | --- |
+| ![Ambient Telemetry Wall Aurora Plasma shader](assets/ambient-wall.png) | ![tuitop in Daylight light theme](assets/daylight-theme.png) |
+
 ## Features
 
 - **Hybrid Pixel + 2x4 Braille compositor (`src/pixel.ts`, `src/iso-system.ts`)**: Full-screen half-block Bayer-dithered truecolor framebuffer with a 2x4 sub-pixel `BrailleOverlay` composited on top, inheriting the exact shaded background color under every cell at 30 fps.
